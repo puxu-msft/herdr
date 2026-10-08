@@ -352,15 +352,16 @@ fn should_prefer_osc52() -> bool {
     )
 }
 
-/// Write clipboard bytes to the system clipboard via native platform tools or OSC 52.
-///
-/// OSC 52 format: `ESC ] 52 ; c ; <base64> BEL`
-///
-/// Some terminals still only honor BEL-terminated OSC 52 writes, so herdr
-/// emits BEL here even though ST works in newer emulators.
-///
-/// Returns true when the text already matches or a clipboard write is dispatched.
-pub fn write_osc52_bytes(bytes: &[u8]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardWriteResult {
+    Written,
+    Unchanged,
+    Forwarded,
+    Failed,
+}
+
+/// Write clipboard bytes through the native adapter or a BEL-terminated OSC 52 request. Some terminals still only honor BEL-terminated OSC 52 writes, so herdr emits BEL even though ST works in newer emulators. A forwarded request does not acknowledge that the terminal updated its clipboard.
+pub(crate) fn write_osc52_bytes(bytes: &[u8]) -> ClipboardWriteResult {
     write_osc52_bytes_with_match(
         bytes,
         should_prefer_osc52(),
@@ -372,18 +373,27 @@ fn write_osc52_bytes_with_match(
     bytes: &[u8],
     prefer_osc52: bool,
     clipboard_text_matches: impl FnOnce(&[u8]) -> Option<bool>,
-) -> bool {
+) -> ClipboardWriteResult {
     if !prefer_osc52 && clipboard_text_matches(bytes) == Some(true) {
         tracing::debug!(bytes = bytes.len(), "suppressed duplicate clipboard write");
-        return true;
+        return ClipboardWriteResult::Unchanged;
     }
 
     if !prefer_osc52 && crate::platform::write_clipboard(bytes) {
-        true
+        ClipboardWriteResult::Written
     } else {
         let sequence = osc52_sequence(bytes);
         let mut stdout = std::io::stdout();
-        stdout.write_all(sequence.as_bytes()).is_ok() && stdout.flush().is_ok()
+        match stdout
+            .write_all(sequence.as_bytes())
+            .and_then(|()| stdout.flush())
+        {
+            Ok(()) => ClipboardWriteResult::Forwarded,
+            Err(err) => {
+                tracing::warn!(%err, "failed to forward clipboard copy to the terminal");
+                ClipboardWriteResult::Failed
+            }
+        }
     }
 }
 
@@ -393,10 +403,13 @@ mod tests {
 
     #[test]
     fn duplicate_clipboard_copy_reports_success() {
-        assert!(write_osc52_bytes_with_match(b"same text", false, |bytes| {
-            assert_eq!(bytes, b"same text");
-            Some(true)
-        }));
+        assert_eq!(
+            write_osc52_bytes_with_match(b"same text", false, |bytes| {
+                assert_eq!(bytes, b"same text");
+                Some(true)
+            }),
+            ClipboardWriteResult::Unchanged
+        );
     }
 
     #[test]
