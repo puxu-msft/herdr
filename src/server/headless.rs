@@ -251,6 +251,7 @@ pub struct HeadlessServer {
     /// Flag set by a stop signal or `server stop`; shares `server_stop`'s flag.
     should_quit: Arc<AtomicBool>,
     server_stop: ServerStop,
+    loop_heartbeat: Arc<crate::server::watchdog::LoopHeartbeat>,
     host_shutdown_requested: Arc<AtomicBool>,
     /// An announced, still cancellable host shutdown; carried across live handoff.
     host_shutdown_intent: crate::platform::HostShutdownIntentCell,
@@ -395,6 +396,7 @@ impl HeadlessServer {
             pending_handoff_repaint_nudge: false,
             should_quit,
             server_stop,
+            loop_heartbeat: crate::server::watchdog::LoopHeartbeat::new(),
             server_event_rx,
             server_event_tx,
         })
@@ -418,6 +420,10 @@ impl HeadlessServer {
             server_stop.request(ShutdownReason::Signal(signal));
             let _ = quit_notify.try_send(ServerEvent::QuitSignal);
         });
+        let _watchdog = crate::server::watchdog::Watchdog::start(
+            self.loop_heartbeat.clone(),
+            self.server_stop.clone(),
+        );
         let quit_notify = self.server_event_tx.clone();
         let _host_shutdown = crate::platform::HostShutdownMonitor::start(
             self.host_shutdown_requested.clone(),
@@ -432,12 +438,14 @@ impl HeadlessServer {
         let mut needs_graphics_render = false;
 
         loop {
+            self.loop_heartbeat.beat();
             crate::render_prof::event("loop.tick");
             crate::render_prof::flush_if_due();
             self.app.reap_finished_detached_processes();
 
             // If shutdown has been initiated, complete it and exit.
             if self.shutting_down {
+                self.loop_heartbeat.shutting_down();
                 self.complete_shutdown().await?;
                 break;
             }
@@ -2929,7 +2937,10 @@ impl HeadlessServer {
 
         let metadata_expired = self.app.expire_due_metadata(Instant::now());
         if let api::schema::Method::ServerLiveHandoff(params) = &msg.request.method {
-            let handoff_result = self.perform_live_handoff(params.clone());
+            let handoff_result = {
+                let _long_operation = self.loop_heartbeat.long_operation();
+                self.perform_live_handoff(params.clone())
+            };
             let handoff_succeeded = handoff_result.is_ok();
             let response = match handoff_result {
                 Ok(()) => serde_json::to_string(&api::schema::SuccessResponse {

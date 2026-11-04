@@ -137,6 +137,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         pending_handoff_repaint_nudge: false,
         should_quit,
         server_stop,
+        loop_heartbeat: crate::server::watchdog::LoopHeartbeat::new(),
         server_event_rx,
         server_event_tx,
     }

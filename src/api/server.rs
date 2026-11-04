@@ -989,9 +989,26 @@ fn dispatch_to_app(
                 "app response channel closed",
             ),
         }),
-        None => response_rx
-            .recv()
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err)),
+        None => match crate::server::watchdog::wait_for_loop_reply(
+            &response_rx,
+            crate::server::watchdog::registered_heartbeat(),
+        ) {
+            Ok(response) => Ok(response),
+            Err(crate::server::watchdog::LoopReplyError::Unresponsive(stalled)) => {
+                return error_response_json(
+                    request_id,
+                    "server_unresponsive",
+                    format!(
+                        "herdr server main loop has not responded for {}s",
+                        stalled.as_secs()
+                    ),
+                );
+            }
+            Err(crate::server::watchdog::LoopReplyError::Disconnected) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "app response channel closed",
+            )),
+        },
     };
 
     match response {
