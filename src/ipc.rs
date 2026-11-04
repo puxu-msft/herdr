@@ -96,12 +96,26 @@ pub(crate) fn connect_local_stream_cancellable(
     }
 }
 
+/// Bind a listener at `path`, refusing a live socket and replacing a stale one. A per-path lock serializes the check and the bind across processes, so two servers starting at once cannot both find the path stale and both bind it.
+pub(crate) fn bind_local_listener_exclusive(
+    path: &Path,
+    busy_message: impl FnOnce(&Path) -> String,
+) -> io::Result<LocalListener> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _lock = crate::platform::lock_socket_path(path)?;
+    prepare_socket_path(path, busy_message)?;
+    bind_local_listener(path)
+}
+
 /// Bind a listener and atomically put it at `path`, replacing any socket file there, live or not. The path never goes missing, so a connecting client always reaches one of the two listeners.
 #[cfg(unix)]
 pub(crate) fn bind_local_listener_replacing(path: &Path, mode: u32) -> io::Result<LocalListener> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let _lock = crate::platform::lock_socket_path(path)?;
     let mut staging = path.as_os_str().to_owned();
     staging.push(format!(".h{}", std::process::id()));
     let staging = std::path::PathBuf::from(staging);
@@ -429,10 +443,9 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(
-            fs::read_dir(&dir).unwrap().count(),
-            1,
-            "only the published socket remains"
+        assert!(
+            !dir.join(format!("s.sock.h{}", std::process::id())).exists(),
+            "the staging name is gone once the socket is published"
         );
         let _client = connect_local_stream(&path).unwrap();
         new.set_nonblocking(ListenerNonblockingMode::Neither)

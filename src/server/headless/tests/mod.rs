@@ -1,4 +1,5 @@
 use super::*;
+use crate::ipc::bind_local_listener;
 
 mod event_fairness;
 mod native_graphics;

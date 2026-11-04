@@ -17,9 +17,9 @@ use crate::api::subscriptions::ActiveSubscription;
 use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_output};
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
 use crate::ipc::{
-    bind_local_listener, is_connection_closed_error, local_stream_peer_closed,
-    poll_local_stream_read, remove_socket_file_if_owned, set_local_stream_polling,
-    socket_file_identity, LocalListener, LocalStream, LocalStreamRead, SocketFileIdentity,
+    is_connection_closed_error, local_stream_peer_closed, poll_local_stream_read,
+    remove_socket_file_if_owned, set_local_stream_polling, socket_file_identity, LocalListener,
+    LocalStream, LocalStreamRead, SocketFileIdentity,
 };
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
@@ -113,8 +113,12 @@ fn bind_api_listener(path: &Path, replace_live_socket: bool) -> std::io::Result<
     }
     #[cfg(not(unix))]
     let _ = replace_live_socket;
-    prepare_socket_path(path)?;
-    let listener = bind_local_listener(path)?;
+    let listener = crate::ipc::bind_local_listener_exclusive(path, |path| {
+        format!(
+            "herdr is already running (socket busy at {})",
+            path.display()
+        )
+    })?;
     restrict_socket_permissions(path)?;
     Ok(listener)
 }
@@ -328,15 +332,6 @@ fn retired_pane_graphics_method_error(line: &str, id: &str) -> Option<ErrorRespo
             code: "unknown_method".into(),
             message: format!("unknown method: {method}"),
         },
-    })
-}
-
-fn prepare_socket_path(path: &Path) -> std::io::Result<()> {
-    crate::ipc::prepare_socket_path(path, |path| {
-        format!(
-            "herdr is already running (socket busy at {})",
-            path.display()
-        )
     })
 }
 

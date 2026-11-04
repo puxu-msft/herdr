@@ -3,7 +3,7 @@ use crate::api::schema::{
     AgentStatus, EventData, EventEnvelope, EventKind, PaneInfo, PaneReadResult, ReadFormat,
     ReadSource,
 };
-use crate::ipc::{poll_local_stream_read_count, LocalStreamReadCount};
+use crate::ipc::{bind_local_listener, poll_local_stream_read_count, LocalStreamReadCount};
 use interprocess::local_socket::traits::Listener as _;
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicU64;

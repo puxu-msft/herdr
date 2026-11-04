@@ -244,8 +244,7 @@ fn publish_handoff_sockets(
                 event_hub.clone(),
                 server_stop.clone(),
             )?;
-            prepare_socket_path(&client_path)?;
-            let listener = bind_local_listener(&client_path)?;
+            let listener = crate::server::socket_paths::bind_public_socket(&client_path)?;
             restrict_socket_permissions(&client_path)?;
             Ok((api_server, listener))
         }

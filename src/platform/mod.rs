@@ -568,6 +568,29 @@ pub(crate) use unix_common::{
 mod client_state;
 pub(crate) use client_state::{create_private_state_file, replace_file, sync_parent_directory};
 
+/// Held while one server checks and binds a socket path; dropping it lets the next server look.
+pub(crate) struct SocketPathLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+/// Serialize binding `socket_path` across processes. Windows keeps its existing bind behavior.
+pub(crate) fn lock_socket_path(socket_path: &std::path::Path) -> std::io::Result<SocketPathLock> {
+    #[cfg(unix)]
+    {
+        let mut lock_path = socket_path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        Ok(SocketPathLock {
+            _file: unix_common::lock_file_exclusive(std::path::Path::new(&lock_path))?,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket_path;
+        Ok(SocketPathLock {})
+    }
+}
+
 #[cfg(not(unix))]
 pub(crate) fn begin_cli_output() {}
 

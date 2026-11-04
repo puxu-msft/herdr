@@ -57,11 +57,9 @@ pub(crate) fn derive_client_socket_from_api_socket(api_socket_path: &Path) -> Pa
     parent.join(format!("{stem}-client.sock"))
 }
 
-/// Prepares a socket path for binding: creates parent directories,
-/// removes stale socket files where no server is listening, and rejects live
-/// sockets that are already in use.
-pub(crate) fn prepare_socket_path(path: &Path) -> io::Result<()> {
-    crate::ipc::prepare_socket_path(path, |path| {
+/// Bind a public server socket, refusing a live one and serializing the check and bind with any other server starting for the same path.
+pub(crate) fn bind_public_socket(path: &Path) -> io::Result<crate::ipc::LocalListener> {
+    crate::ipc::bind_local_listener_exclusive(path, |path| {
         format!(
             "herdr server is already running (socket busy at {})",
             path.display()
@@ -123,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_socket_path_removes_stale_socket() {
+    fn public_socket_bind_replaces_a_stale_socket() {
         let dir = PathBuf::from(format!(
             "/tmp/hs-{}-{}",
             std::process::id(),
@@ -147,15 +145,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        let result = prepare_socket_path(&socket_path);
-        assert!(result.is_ok(), "should remove stale socket: {result:?}");
-        assert!(!socket_path.exists());
+        let result = bind_public_socket(&socket_path);
+        assert!(
+            result.is_ok(),
+            "should replace stale socket: {:?}",
+            result.err()
+        );
+        assert!(std::os::unix::net::UnixStream::connect(&socket_path).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn prepare_socket_path_rejects_live_socket() {
+    fn public_socket_bind_rejects_a_live_socket() {
         let dir = PathBuf::from(format!(
             "/tmp/hl-{}-{}",
             std::process::id(),
@@ -169,10 +171,47 @@ mod tests {
 
         let _listener = UnixListener::bind(&socket_path).expect("bind");
 
-        let result = prepare_socket_path(&socket_path);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        let result = bind_public_socket(&socket_path);
+        assert_eq!(
+            result.err().map(|err| err.kind()),
+            Some(io::ErrorKind::AddrInUse)
+        );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_socket_bind_waits_for_a_concurrent_bind_to_finish() {
+        let dir = PathBuf::from(format!(
+            "/tmp/hw-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("serial.sock");
+        // Another server is between its stale check and its bind.
+        let held = crate::platform::lock_socket_path(&socket_path).unwrap();
+
+        let waiting = {
+            let path = socket_path.clone();
+            std::thread::spawn(move || bind_public_socket(&path))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !waiting.is_finished(),
+            "a second server must not inspect the path while the first is binding it"
+        );
+        let _first = UnixListener::bind(&socket_path).expect("first server binds");
+        drop(held);
+
+        let second = waiting.join().unwrap();
+        assert_eq!(
+            second.err().map(|err| err.kind()),
+            Some(io::ErrorKind::AddrInUse)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

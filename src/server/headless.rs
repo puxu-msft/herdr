@@ -40,8 +40,7 @@ use crate::app;
 use crate::config;
 use crate::events::AppEvent;
 use crate::ipc::{
-    bind_local_listener, remove_socket_file_if_owned, socket_file_identity, LocalListener,
-    SocketFileIdentity,
+    remove_socket_file_if_owned, socket_file_identity, LocalListener, SocketFileIdentity,
 };
 use crate::protocol::{
     self, AttachScrollDirection, AttachScrollSource, FrameData, ServerMessage, MAX_FRAME_SIZE,
@@ -69,9 +68,7 @@ use crate::server::pane_input::{
     terminal_attach_mouse_position,
 };
 use crate::server::shutdown::{ServerStop, ShutdownReason};
-use crate::server::socket_paths::{
-    client_socket_path, prepare_socket_path, restrict_socket_permissions,
-};
+use crate::server::socket_paths::{client_socket_path, restrict_socket_permissions};
 use crate::server::terminal_attach::paste_payload_for_runtime;
 
 mod bootstrap;
@@ -326,8 +323,7 @@ impl HeadlessServer {
         server_stop: ServerStop,
     ) -> io::Result<Self> {
         let client_path = client_socket_path();
-        prepare_socket_path(&client_path)?;
-        let listener = bind_local_listener(&client_path)?;
+        let listener = crate::server::socket_paths::bind_public_socket(&client_path)?;
         restrict_socket_permissions(&client_path)?;
         Self::with_client_listener(
             app,
