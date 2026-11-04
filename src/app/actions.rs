@@ -1698,6 +1698,16 @@ impl AppState {
             .clone();
         let previous_seen = self.workspaces[ws_idx].pane_state(pane_id)?.seen;
         let now = Instant::now();
+        // Only restored panes whose agent has not started again carry a dormant name, so the scan is rare.
+        let dormant_name_is_free = self
+            .terminals
+            .get(&terminal_id)
+            .and_then(crate::terminal::TerminalState::dormant_agent_name)
+            .map(|name| {
+                !self.terminals.iter().any(|(id, other)| {
+                    *id != terminal_id && other.agent_name.as_deref() == Some(name)
+                })
+            });
         let (
             mutation,
             managed_changed,
@@ -1711,6 +1721,9 @@ impl AppState {
             let had_completion = terminal.last_agent_completion_seq.is_some() || !previous_seen;
             let resume_revision = terminal.reported_resume_revision();
             let mutation = update(terminal);
+            if let Some(name_is_free) = dormant_name_is_free {
+                terminal.promote_dormant_agent_name(name_is_free);
+            }
             terminal.reconcile_reported_resume();
             // Resume-only changes return no mutation but must still be saved.
             if terminal.reported_resume_revision() != resume_revision {
@@ -2999,6 +3012,71 @@ mod tests {
         assert_eq!(state.workspaces.len(), 1);
         state.assert_invariants_for_test();
     }
+    fn dormant_name_state(
+        other_live_name: Option<&str>,
+    ) -> (AppState, PaneId, crate::terminal::TerminalId) {
+        let mut state = app_with_workspaces(&["dormant", "other"]);
+        let pane_id = *state.workspaces[0].panes.keys().next().unwrap();
+        let terminal_id = state.workspaces[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_dormant_agent_name("reviewer".into(), None);
+        if let Some(name) = other_live_name {
+            let other_pane = *state.workspaces[1].panes.keys().next().unwrap();
+            let other_terminal = state.workspaces[1].panes[&other_pane]
+                .attached_terminal_id
+                .clone();
+            state
+                .terminals
+                .get_mut(&other_terminal)
+                .unwrap()
+                .set_agent_name(name.into());
+        }
+        (state, pane_id, terminal_id)
+    }
+
+    fn agent_appears(state: &mut AppState, pane_id: PaneId) {
+        state.handle_app_event(AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::Codex),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+    }
+
+    #[test]
+    fn restored_agent_name_becomes_live_when_an_agent_starts_in_its_pane() {
+        let (mut state, pane_id, terminal_id) = dormant_name_state(None);
+        state.session_dirty = false;
+
+        agent_appears(&mut state, pane_id);
+
+        assert_eq!(
+            state.terminals[&terminal_id].agent_name.as_deref(),
+            Some("reviewer")
+        );
+        assert!(state.session_dirty, "the promoted name must be saved");
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn restored_agent_name_used_by_another_agent_is_not_duplicated() {
+        let (mut state, pane_id, terminal_id) = dormant_name_state(Some("reviewer"));
+
+        agent_appears(&mut state, pane_id);
+
+        assert_eq!(state.terminals[&terminal_id].agent_name, None);
+        assert_eq!(state.terminals[&terminal_id].dormant_agent_name(), None);
+        state.assert_invariants_for_test();
+    }
+
     #[test]
     fn state_changed_updates_pane() {
         let mut state = app_with_workspaces(&["test"]);

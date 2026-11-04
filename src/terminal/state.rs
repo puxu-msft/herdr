@@ -143,6 +143,8 @@ pub struct TerminalState {
     pub manual_label: Option<String>,
     pub agent_name: Option<String>,
     agent_name_owner: Option<AgentNameOwner>,
+    /// Name restored for an agent that has not started again yet. It is saved like a live name and becomes live when an agent next appears in this pane.
+    dormant_agent_name: Option<(String, Option<Agent>)>,
     managed_agent: Option<ManagedAgent>,
     codex_prompt_ready: bool,
     managed_agent_launch_session: Option<crate::agent_resume::PersistedAgentSession>,
@@ -183,6 +185,7 @@ impl TerminalState {
             manual_label: None,
             agent_name: None,
             agent_name_owner: None,
+            dormant_agent_name: None,
             managed_agent: None,
             codex_prompt_ready: false,
             managed_agent_launch_session: None,
@@ -2107,7 +2110,43 @@ impl TerminalState {
         self.manual_label = None;
     }
 
+    pub fn set_dormant_agent_name(&mut self, name: String, managed_kind: Option<Agent>) {
+        if !name.is_empty() {
+            self.dormant_agent_name = Some((name, managed_kind));
+        }
+    }
+
+    pub fn dormant_agent_name(&self) -> Option<&str> {
+        self.dormant_agent_name
+            .as_ref()
+            .map(|(name, _)| name.as_str())
+    }
+
+    pub fn dormant_managed_agent_kind(&self) -> Option<Agent> {
+        self.dormant_agent_name.as_ref().and_then(|(_, kind)| *kind)
+    }
+
+    /// Make the dormant name live once an agent runs in this pane again. A name another live agent took meanwhile is dropped instead.
+    pub fn promote_dormant_agent_name(&mut self, name_is_free: bool) {
+        if self.agent_name.is_some() || self.effective_agent_label().is_none() {
+            return;
+        }
+        let Some((name, _)) = self.dormant_agent_name.take() else {
+            return;
+        };
+        if name_is_free {
+            self.set_agent_name(name);
+        } else {
+            tracing::info!(
+                terminal = %self.id,
+                name = %name,
+                "dropping restored agent name already used by another agent"
+            );
+        }
+    }
+
     pub fn set_agent_name(&mut self, name: String) {
+        self.dormant_agent_name = None;
         self.agent_name = (!name.is_empty()).then_some(name);
         self.agent_name_owner = self.agent_name.as_ref().and_then(|_| {
             self.hook_authority
@@ -2310,6 +2349,7 @@ impl TerminalState {
     }
 
     pub fn clear_agent_name(&mut self) {
+        self.dormant_agent_name = None;
         self.codex_prompt_ready = false;
         if self
             .managed_agent_launch_session
@@ -6416,5 +6456,48 @@ mod tests {
             terminal.hook_authority.as_ref().unwrap().source,
             "custom:pi"
         );
+    }
+
+    fn dormant_terminal() -> TerminalState {
+        let mut terminal = TerminalState::new(TerminalId::alloc(), std::env::temp_dir());
+        terminal.set_dormant_agent_name("reviewer".into(), None);
+        terminal
+    }
+
+    #[test]
+    fn dormant_agent_name_waits_for_an_agent_then_becomes_live() {
+        let mut terminal = dormant_terminal();
+
+        terminal.promote_dormant_agent_name(true);
+        assert_eq!(terminal.agent_name, None, "a plain shell gets no live name");
+        assert_eq!(terminal.dormant_agent_name(), Some("reviewer"));
+
+        terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
+        terminal.promote_dormant_agent_name(true);
+        assert_eq!(terminal.agent_name.as_deref(), Some("reviewer"));
+        assert_eq!(terminal.dormant_agent_name(), None);
+    }
+
+    #[test]
+    fn dormant_agent_name_taken_meanwhile_is_dropped() {
+        let mut terminal = dormant_terminal();
+        terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
+
+        terminal.promote_dormant_agent_name(false);
+
+        assert_eq!(terminal.agent_name, None);
+        assert_eq!(terminal.dormant_agent_name(), None);
+    }
+
+    #[test]
+    fn explicit_naming_replaces_a_dormant_name() {
+        let mut named = dormant_terminal();
+        named.set_agent_name("builder".into());
+        assert_eq!(named.agent_name.as_deref(), Some("builder"));
+        assert_eq!(named.dormant_agent_name(), None);
+
+        let mut cleared = dormant_terminal();
+        cleared.clear_agent_name();
+        assert_eq!(cleared.dormant_agent_name(), None);
     }
 }

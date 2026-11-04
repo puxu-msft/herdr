@@ -660,7 +660,8 @@ fn restore_tab(
                 (Some(agent_name), Some(agent)) => {
                     terminal.restore_managed_agent(agent_name, agent)
                 }
-                (Some(_), None) => {}
+                // The resumed session is the same agent, so a name it was given keeps following it.
+                (Some(agent_name), None) => terminal.set_agent_name(agent_name),
                 (None, _) => {}
             }
             if let Some(agent) = initial_restore_agent {
@@ -758,13 +759,21 @@ fn restore_tab(
                 if let Some(resume) = restored_agent_resume {
                     terminal.restore_reported_resume(resume);
                 }
+                #[cfg(unix)]
+                let imported_agent_running = handoff_agent_state.is_some();
+                #[cfg(not(unix))]
+                let imported_agent_running = false;
                 match (saved_agent_name, saved_managed_agent) {
                     (Some(agent_name), Some(agent)) if was_imported => {
                         terminal.restore_managed_agent(agent_name, agent)
                     }
-                    (Some(_), Some(_)) => {}
-                    (Some(agent_name), None) if was_imported => terminal.set_agent_name(agent_name),
-                    (Some(_), None) => {}
+                    (Some(agent_name), None) if was_imported && imported_agent_running => {
+                        terminal.set_agent_name(agent_name)
+                    }
+                    // No agent runs in this pane yet; the name waits for the next one to start.
+                    (Some(agent_name), managed_kind) => {
+                        terminal.set_dormant_agent_name(agent_name, managed_kind)
+                    }
                     (None, _) => {}
                 }
                 // A prefilled agent has not started, so only an imported live process is known to be an idle agent.
@@ -2183,6 +2192,35 @@ mod tests {
             "the saved session stays available for the next save"
         );
         assert_eq!(terminal.launch_argv, Some(vec!["codex".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn restored_agent_names_follow_resumed_sessions_and_otherwise_wait() {
+        let mut pane = saved_pane(Some(codex_session()), None);
+        pane.agent_name = Some("reviewer".into());
+        let snapshot = single_pane_snapshot(pane);
+
+        let (_workspaces, resumed, _runtimes) = restore_with_policy(&snapshot, test_launch(true));
+        let resumed = resumed.values().next().unwrap();
+        assert_eq!(
+            resumed.agent_name.as_deref(),
+            Some("reviewer"),
+            "a resumed session keeps the name it was given"
+        );
+
+        let (_workspaces, prefilled, _runtimes) = restore_with_policy(
+            &snapshot,
+            crate::config::RestoreLaunchPolicy {
+                agents: crate::config::RestoreLaunchMode::Prefill,
+                commands: crate::config::RestoreLaunchMode::Prefill,
+            },
+        );
+        let prefilled = prefilled.values().next().unwrap();
+        assert_eq!(
+            prefilled.agent_name, None,
+            "no agent runs until the prefill is submitted"
+        );
+        assert_eq!(prefilled.dormant_agent_name(), Some("reviewer"));
     }
 
     #[tokio::test]

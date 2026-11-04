@@ -117,6 +117,8 @@ Unsupported, missing, invalid, duplicated, or stale session references restore a
 
 With `agent_restore = "run"`, a pane whose agent session is resumed does not replay its saved pane history. Prefilled panes replay it.
 
+Agent names survive restarts. A resumed session keeps its name. Otherwise Herdr holds the name for the pane and gives it to the next agent that starts there, unless another agent took the name in the meantime.
+
 ## Live handoff
 
 Live handoff is for update and remote attach flows that need to replace a running Herdr server. It asks the old server to transfer live panes to the new server, so pane processes can keep running across the server replacement.

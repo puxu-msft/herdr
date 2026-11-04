@@ -340,13 +340,20 @@ fn capture_tab(
         let label = terminal.and_then(|terminal| terminal.manual_label.clone());
         let (agent_name, managed_agent_kind) = terminal
             .filter(|terminal| !terminal.managed_agent_launch_pending())
-            .map(|terminal| {
-                (
-                    terminal.agent_name.clone(),
+            .map(|terminal| match terminal.agent_name.clone() {
+                Some(name) => (
+                    Some(name),
                     terminal
                         .managed_agent_kind()
                         .map(|agent| crate::detect::agent_label(agent).to_string()),
-                )
+                ),
+                // A dormant name is saved like a live one so it survives further restarts.
+                None => (
+                    terminal.dormant_agent_name().map(str::to_owned),
+                    terminal
+                        .dormant_managed_agent_kind()
+                        .map(|agent| crate::detect::agent_label(agent).to_string()),
+                ),
             })
             .unwrap_or_default();
         let launch_argv = terminal.and_then(|terminal| terminal.launch_argv.clone());
@@ -592,6 +599,26 @@ mod tests {
             LayoutSnapshot::Split { ratio, .. } => Some(*ratio),
             LayoutSnapshot::Pane(_) => None,
         }
+    }
+
+    #[test]
+    fn dormant_agent_name_is_saved_like_a_live_name() {
+        let mut state = state_with_workspaces(&["dormant-name"]);
+        let root = state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = state.workspaces[0].tabs[0].panes[&root]
+            .attached_terminal_id
+            .clone();
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_dormant_agent_name("reviewer".into(), Some(crate::detect::Agent::Pi));
+
+        let snapshot = capture_from_state(&state);
+
+        let pane = &snapshot.workspaces[0].tabs[0].panes[&root.raw()];
+        assert_eq!(pane.agent_name.as_deref(), Some("reviewer"));
+        assert_eq!(pane.managed_agent_kind.as_deref(), Some("pi"));
     }
 
     #[test]
