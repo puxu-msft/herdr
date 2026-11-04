@@ -1499,7 +1499,7 @@
         {
           "key": "experimental.pane_history",
           "type": "boolean",
-          "default": "false",
+          "default": "true",
           "description": "Persist pane screen history to session-history.json."
         },
         {

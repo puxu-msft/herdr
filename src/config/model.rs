@@ -1072,14 +1072,14 @@ impl Default for RemoteConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct ExperimentalConfig {
     /// Allow launching herdr inside an existing herdr pane. Default: false.
     pub allow_nested: bool,
     /// Deprecated compatibility key for `terminal.kitty_graphics`.
     pub kitty_graphics: Option<bool>,
-    /// Persist pane screen history to session-history.json. Default: false.
+    /// Persist pane screen history to session-history.json. Default: true.
     pub pane_history: bool,
     /// Expose the focused pane's cursor anchor to the outer terminal even when
     /// the pane requested `?25l`, so macOS native input methods keep tracking
@@ -1115,6 +1115,21 @@ pub struct ExperimentalConfig {
     /// elsewhere and a best-effort no-op if the switch fails.
     /// Default: false.
     pub switch_ascii_input_source_in_prefix: bool,
+}
+
+impl Default for ExperimentalConfig {
+    fn default() -> Self {
+        Self {
+            allow_nested: false,
+            kitty_graphics: None,
+            // This fork replays recent pane screens after a server restart by default.
+            pane_history: true,
+            reveal_hidden_cursor_for_cjk_ime: false,
+            cjk_ime_agents: Vec::new(),
+            cjk_ime_cursor_shape: ImeCursorShape::default(),
+            switch_ascii_input_source_in_prefix: false,
+        }
+    }
 }
 
 impl Default for KeysConfig {
@@ -2028,16 +2043,17 @@ headless_rows = 50
     }
 
     #[test]
-    fn pane_history_persistence_is_opt_in() {
-        assert!(!Config::default().experimental.pane_history);
+    fn pane_history_persistence_is_on_by_default() {
+        assert!(Config::default().experimental.pane_history);
 
-        let toml = r#"
-[experimental]
-pane_history = true
-"#;
-        let config: Config = toml::from_str(toml).unwrap();
+        let config: Config = toml::from_str("[experimental]\nallow_nested = true\n").unwrap();
+        assert!(
+            config.experimental.pane_history,
+            "a partial [experimental] table keeps the default"
+        );
 
-        assert!(config.experimental.pane_history);
+        let config: Config = toml::from_str("[experimental]\npane_history = false\n").unwrap();
+        assert!(!config.experimental.pane_history);
     }
 
     #[test]

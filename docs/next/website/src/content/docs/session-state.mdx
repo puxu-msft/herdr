@@ -59,14 +59,12 @@ Snapshots contain layout and agent session references, not running processes or 
 
 Pane screen history restores recent terminal contents after a full server restart without restoring the old process.
 
-Pane screen history is off by default because pane output can include secrets, tokens, prompts, and command output. Enable it in the config file:
+Pane screen history is on by default in this build. Pane output can include secrets, tokens, prompts, and command output, so Herdr writes `session-history.json` next to `session.json` readable only by your user. Treat the Herdr config/session directory like terminal history. Disable it in the config file:
 
 ```toml
 [experimental]
-pane_history = true
+pane_history = false
 ```
-
-When enabled, Herdr stores saved pane history in `session-history.json` next to `session.json`. Treat the Herdr config/session directory like terminal history.
 
 History is replayed only when it matches the exact saved layout. History from a different layout, including after manual snapshot recovery, is ignored. Older history files without layout verification are also ignored; newly saved history can be replayed on the next restart.
 
