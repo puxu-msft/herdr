@@ -74,16 +74,21 @@ pane_history = false
 
 一些智能体可以恢复它们自己的对话会话。Herdr 可以使用官方集成上报的会话引用,在 Herdr 服务器重启后重新启动受支持的智能体窗格。
 
-这默认开启。关闭方法:
+默认情况下,Herdr 会在每个符合条件的窗格中启动 shell,回放保存的屏幕历史,并把智能体的恢复命令输入到提示符处但不执行。按 Enter 即可恢复对话。用 `agent_restore` 选择行为:
 
 ```toml
 [session]
-resume_agents_on_restore = false
+# "prefill"(默认)输入恢复命令,"run"(别名 "resume")直接执行,"off" 启动普通 shell
+agent_restore = "prefill"
 ```
 
-Herdr 会恢复通过当前官方 Herdr 集成上报了原生会话引用的窗格,以及智能体自己上报了恢复命令的窗格。参阅[为你的智能体添加 Herdr 支持](/zh-cn/docs/add-herdr-support/)。
+未设置 `agent_restore` 时,旧的 `resume_agents_on_restore` 仍然有效:`true` 相当于 `"run"`,`false` 相当于 `"off"`。
 
-当客户端连接并提供终端尺寸和主题上下文后,Herdr 会跨工作区和标签页恢复符合条件的智能体窗格,不需要等每个窗格被聚焦。
+Herdr 使用通过当前官方 Herdr 集成上报了原生会话引用的窗格,以及智能体自己上报了恢复命令的窗格。参阅[为你的智能体添加 Herdr 支持](/zh-cn/docs/add-herdr-support/)。
+
+使用 `"run"` 时,Herdr 会等客户端连接并提供终端尺寸和主题上下文后,再跨工作区和标签页恢复符合条件的智能体窗格,不需要等每个窗格被聚焦。
+
+以命令启动的窗格(例如通过 socket API 的 `layout.apply` 方法并指定 `command` 创建的窗格)会在重启后保留该命令。`command_restore` 决定如何处理它:`"prefill"`(默认)把命令输入到提示符处,`"run"` 直接执行,`"off"` 启动普通 shell。命令会一直保存,直到窗格关闭。
 
 智能体原生会话恢复需要以下版本或更新的 Herdr 集成:
 
@@ -111,7 +116,7 @@ Herdr 会恢复通过当前官方 Herdr 集成上报了原生会话引用的窗�
 
 不受支持、缺失、无效、重复或过期的会话引用,会在保存的窗格目录中作为普通 shell 恢复。
 
-如果某个窗格适用智能体原生会话恢复,Herdr 会对该窗格恢复智能体会话,而不是回放保存的窗格历史。
+使用 `agent_restore = "run"` 时,恢复了智能体会话的窗格不会回放保存的窗格历史。预填的窗格会回放。
 
 ## 实时交接
 

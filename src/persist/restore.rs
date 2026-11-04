@@ -25,7 +25,50 @@ use super::{
 
 struct AgentRestoreState<'a> {
     enabled: bool,
+    /// Whether the resume command runs on restore rather than being typed at the prompt.
+    auto_run: bool,
     resumed_sessions: &'a mut HashSet<String>,
+}
+
+/// Imported panes keep their processes. A pane whose import failed keeps the automatic agent resume it always had.
+#[cfg(unix)]
+const HANDOFF_LAUNCH: crate::config::RestoreLaunchPolicy = crate::config::RestoreLaunchPolicy {
+    agents: crate::config::RestoreLaunchMode::Run,
+    commands: crate::config::RestoreLaunchMode::Off,
+};
+
+/// How long a restored shell may take to start its line editor before prefilled input is written anyway. Shells without a line editor never signal readiness.
+const RESTORE_INPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Input for a cold-restored pane. A planned agent resume command is prefilled; otherwise the pane's launch command follows the command policy. Panes that carried an agent session follow the agent policy only.
+fn pane_restore_input(
+    imported: bool,
+    agent_plan: Option<&crate::agent_resume::AgentResumePlan>,
+    has_saved_agent: bool,
+    launch_argv: Option<&[String]>,
+    launch: crate::config::RestoreLaunchPolicy,
+) -> Option<bytes::Bytes> {
+    if imported {
+        return None;
+    }
+    if let Some(plan) = agent_plan {
+        return restore_input(&plan.argv, crate::config::RestoreLaunchMode::Prefill);
+    }
+    if has_saved_agent {
+        return None;
+    }
+    launch_argv.and_then(|argv| restore_input(argv, launch.commands))
+}
+
+/// Input typed into a restored shell for a saved command, or `None` when the mode starts a plain shell.
+fn restore_input(argv: &[String], mode: crate::config::RestoreLaunchMode) -> Option<bytes::Bytes> {
+    let mut input = crate::agent_resume::shell_command_from_argv(argv)?;
+    match mode {
+        crate::config::RestoreLaunchMode::Prefill => {}
+        crate::config::RestoreLaunchMode::Run => input.push('\r'),
+        crate::config::RestoreLaunchMode::Off => return None,
+    }
+    Some(bytes::Bytes::from(input))
 }
 
 struct PaneRestoreStartup<'a> {
@@ -38,7 +81,7 @@ struct PaneRestoreStartup<'a> {
 struct RestoreRuntimeContext<'a> {
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'a>,
-    resume_agents_on_restore: bool,
+    launch: crate::config::RestoreLaunchPolicy,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
@@ -71,7 +114,7 @@ pub fn restore(
     scrollback_limit_bytes: usize,
     default_shell: &str,
     shell_mode: crate::config::ShellModeConfig,
-    resume_agents_on_restore: bool,
+    launch: crate::config::RestoreLaunchPolicy,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
@@ -84,7 +127,7 @@ pub fn restore(
         cols,
         scrollback_limit_bytes,
         crate::pane::PaneShellConfig::new(default_shell, shell_mode),
-        resume_agents_on_restore,
+        launch,
         &mut imported_panes,
         events,
         render_notify,
@@ -110,7 +153,7 @@ pub fn restore_handoff(
         80,
         scrollback_limit_bytes,
         crate::pane::PaneShellConfig::new(default_shell, shell_mode),
-        true,
+        HANDOFF_LAUNCH,
         imports,
         events,
         render_notify,
@@ -193,7 +236,7 @@ fn restore_with_imports_strict(
     cols: u16,
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
-    resume_agents_on_restore: bool,
+    launch: crate::config::RestoreLaunchPolicy,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -206,7 +249,7 @@ fn restore_with_imports_strict(
         cols,
         scrollback_limit_bytes,
         shell_config,
-        resume_agents_on_restore,
+        launch,
         imported_panes,
         events,
         render_notify,
@@ -233,7 +276,7 @@ fn restore_with_imports(
     cols: u16,
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
-    resume_agents_on_restore: bool,
+    launch: crate::config::RestoreLaunchPolicy,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -246,7 +289,7 @@ fn restore_with_imports(
         cols,
         scrollback_limit_bytes,
         shell_config,
-        resume_agents_on_restore,
+        launch,
         imported_panes,
         events,
         render_notify,
@@ -262,7 +305,7 @@ fn restore_with_imports_and_failures(
     cols: u16,
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
-    resume_agents_on_restore: bool,
+    launch: crate::config::RestoreLaunchPolicy,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -285,7 +328,7 @@ fn restore_with_imports_and_failures(
         let runtime_context = RestoreRuntimeContext {
             scrollback_limit_bytes,
             shell_config,
-            resume_agents_on_restore,
+            launch,
             events: events.clone(),
             render_notify: render_notify.clone(),
             render_dirty: render_dirty.clone(),
@@ -544,7 +587,8 @@ fn restore_tab(
             old_id.and_then(|old_id| history.and_then(|history| history.panes.get(old_id)));
         let startup = {
             let mut agent_restore = AgentRestoreState {
-                enabled: runtime_context.resume_agents_on_restore,
+                enabled: runtime_context.launch.agents != crate::config::RestoreLaunchMode::Off,
+                auto_run: runtime_context.launch.agents == crate::config::RestoreLaunchMode::Run,
                 resumed_sessions: resumed_agent_sessions,
             };
             pane_restore_startup(
@@ -584,15 +628,25 @@ fn restore_tab(
         let handoff_agent_state = imported_runtime
             .as_ref()
             .and_then(|imported| imported.state.agent_state.clone());
-        let pending_native_agent_restore = if was_imported {
+        let pending_native_agent_restore = if was_imported
+            || runtime_context.launch.agents != crate::config::RestoreLaunchMode::Run
+        {
             None
         } else {
             startup.restore_plan.clone()
         };
+        let restore_input = pane_restore_input(
+            was_imported,
+            startup.restore_plan.as_ref(),
+            saved_agent_session.is_some() || saved_agent_resume.is_some(),
+            saved_launch_argv.as_deref(),
+            runtime_context.launch,
+        );
         if let Some(plan) = pending_native_agent_restore {
             let terminal_id = TerminalId::alloc();
             let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone())
                 .with_pending_agent_resume_plan(plan);
+            terminal.launch_argv = saved_launch_argv;
             if let Some(label) = saved_label {
                 terminal.set_manual_label(label);
             }
@@ -688,9 +742,11 @@ fn restore_tab(
             Ok(runtime) => {
                 let terminal_id = TerminalId::alloc();
                 let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone());
-                if was_imported {
-                    if let Some(argv) = saved_launch_argv {
-                        terminal = terminal.with_launch_argv(argv).with_respawn_shell_on_exit();
+                if let Some(argv) = saved_launch_argv {
+                    // A cold-restored pane is a shell again; the command stays saved until the pane closes.
+                    terminal = terminal.with_launch_argv(argv);
+                    if was_imported {
+                        terminal = terminal.with_respawn_shell_on_exit();
                     }
                 }
                 if let Some(label) = saved_label {
@@ -711,7 +767,8 @@ fn restore_tab(
                     (Some(_), None) => {}
                     (None, _) => {}
                 }
-                if let Some(agent) = initial_restore_agent {
+                // A prefilled agent has not started, so only an imported live process is known to be an idle agent.
+                if let Some(agent) = initial_restore_agent.filter(|_| was_imported) {
                     let _ = terminal.set_detected_state_with_screen_signals_at(
                         Some(agent),
                         AgentState::Idle,
@@ -721,6 +778,13 @@ fn restore_tab(
                         false,
                         std::time::Instant::now(),
                     );
+                }
+                if let Some(input) = restore_input {
+                    if let Err(err) =
+                        runtime.write_when_line_editor_ready(input, RESTORE_INPUT_TIMEOUT)
+                    {
+                        warn!(pane_id = id.raw(), err = %err, "failed to queue restored command input");
+                    }
                 }
                 #[cfg(unix)]
                 if let Some(agent_state) = handoff_agent_state {
@@ -852,7 +916,8 @@ fn pane_restore_startup<'a>(
 
     PaneRestoreStartup {
         restore_plan,
-        initial_history_ansi: if has_native_agent_restore {
+        // A prefilled resume command has not replaced the screen yet, so the saved history still applies.
+        initial_history_ansi: if has_native_agent_restore && agent_restore.auto_run {
             None
         } else {
             history.map(|history| history.ansi.as_str())
@@ -1012,6 +1077,18 @@ fn collect_ids_inner(node: &Node, ids: &mut Vec<PaneId>) {
 
 #[cfg(test)]
 mod tests {
+    /// Upstream characterization tests pass the old resume flag: true resumed agents automatically.
+    fn test_launch(resume_agents: bool) -> crate::config::RestoreLaunchPolicy {
+        crate::config::RestoreLaunchPolicy {
+            agents: if resume_agents {
+                crate::config::RestoreLaunchMode::Run
+            } else {
+                crate::config::RestoreLaunchMode::Off
+            },
+            commands: crate::config::RestoreLaunchMode::Off,
+        }
+    }
+
     use super::*;
 
     fn test_session_path(name: &str) -> String {
@@ -1231,6 +1308,7 @@ mod tests {
         let mut resumed = HashSet::new();
         let mut agent_restore = AgentRestoreState {
             enabled: true,
+            auto_run: true,
             resumed_sessions: &mut resumed,
         };
 
@@ -1262,6 +1340,7 @@ mod tests {
         let mut resumed = HashSet::new();
         let mut agent_restore = AgentRestoreState {
             enabled: true,
+            auto_run: true,
             resumed_sessions: &mut resumed,
         };
 
@@ -1312,6 +1391,7 @@ mod tests {
         let mut resumed = HashSet::new();
         let mut agent_restore = AgentRestoreState {
             enabled: true,
+            auto_run: true,
             resumed_sessions: &mut resumed,
         };
 
@@ -1347,6 +1427,7 @@ mod tests {
         let mut resumed = HashSet::new();
         let mut disabled = AgentRestoreState {
             enabled: false,
+            auto_run: true,
             resumed_sessions: &mut resumed,
         };
         let startup = pane_restore_startup(
@@ -1375,6 +1456,7 @@ mod tests {
         let mut resumed = HashSet::new();
         let mut agent_restore = AgentRestoreState {
             enabled: false,
+            auto_run: true,
             resumed_sessions: &mut resumed,
         };
 
@@ -1471,7 +1553,7 @@ mod tests {
                     test_restore_shell()
                 },
                 crate::config::ShellModeConfig::NonLogin,
-                false,
+                test_launch(false),
                 events,
                 Arc::new(Notify::new()),
                 Arc::new(RenderSignal::new()),
@@ -1578,7 +1660,7 @@ mod tests {
             0,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            false,
+            test_launch(false),
             events,
             Arc::new(Notify::new()),
             Arc::new(RenderSignal::new()),
@@ -1673,7 +1755,7 @@ mod tests {
             0,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            false,
+            test_launch(false),
             events,
             Arc::new(Notify::new()),
             Arc::new(RenderSignal::new()),
@@ -1782,7 +1864,7 @@ mod tests {
             0,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            false,
+            test_launch(false),
             events,
             Arc::new(Notify::new()),
             Arc::new(RenderSignal::new()),
@@ -1894,7 +1976,7 @@ mod tests {
             0,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            true,
+            test_launch(true),
             events,
             Arc::new(Notify::new()),
             Arc::new(RenderSignal::new()),
@@ -1942,6 +2024,192 @@ mod tests {
         );
     }
 
+    fn single_pane_snapshot(pane: super::super::snapshot::PaneSnapshot) -> SessionSnapshot {
+        SessionSnapshot {
+            version: super::super::snapshot::SNAPSHOT_VERSION,
+            workspaces: vec![WorkspaceSnapshot {
+                id: Some("workspace".into()),
+                custom_name: None,
+                identity_cwd: pane.cwd.clone(),
+                worktree_space: None,
+                public_pane_numbers: HashMap::new(),
+                next_public_pane_number: 0,
+                public_tab_numbers: Vec::new(),
+                next_public_tab_number: 0,
+                tabs: vec![TabSnapshot {
+                    custom_name: None,
+                    layout: LayoutSnapshot::Pane(0),
+                    panes: HashMap::from([(0, pane)]),
+                    zoomed: false,
+                    focused: Some(0),
+                    root_pane: Some(0),
+                }],
+                active_tab: 0,
+            }],
+            active: Some(0),
+            selected: 0,
+            sidebar_width: None,
+            sidebar_section_split: None,
+            collapsed_space_keys: Default::default(),
+        }
+    }
+
+    fn saved_pane(
+        agent_session: Option<super::super::snapshot::PaneAgentSessionSnapshot>,
+        launch_argv: Option<Vec<String>>,
+    ) -> super::super::snapshot::PaneSnapshot {
+        super::super::snapshot::PaneSnapshot {
+            cwd: std::env::current_dir().unwrap(),
+            label: None,
+            agent_name: None,
+            managed_agent_kind: None,
+            agent_session,
+            agent_resume: None,
+            launch_argv,
+        }
+    }
+
+    fn codex_session() -> super::super::snapshot::PaneAgentSessionSnapshot {
+        super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:codex".into(),
+            agent: "codex".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "codex-session".into(),
+        }
+    }
+
+    fn restore_with_policy(
+        snapshot: &SessionSnapshot,
+        launch: crate::config::RestoreLaunchPolicy,
+    ) -> RestoredSession {
+        restore(
+            snapshot,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            launch,
+            mpsc::channel(4).0,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        )
+    }
+
+    #[test]
+    fn pane_restore_input_follows_agent_and_command_policies() {
+        use crate::config::RestoreLaunchMode::{Off, Prefill, Run};
+        let policy = |agents, commands| crate::config::RestoreLaunchPolicy { agents, commands };
+        let command = vec!["npm".to_string(), "run".into(), "dev server".into()];
+        let plan = crate::agent_resume::AgentResumePlan {
+            agent: "codex".into(),
+            argv: vec!["codex".into(), "resume".into(), "it's-1".into()],
+            dedupe_key: "codex".into(),
+        };
+        let input = |imported, plan, has_agent, argv: Option<&[String]>, launch| {
+            pane_restore_input(imported, plan, has_agent, argv, launch)
+                .map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
+        };
+
+        assert_eq!(
+            input(false, None, false, Some(&command), policy(Prefill, Prefill)).as_deref(),
+            Some("npm run 'dev server'")
+        );
+        assert_eq!(
+            input(false, None, false, Some(&command), policy(Prefill, Run)).as_deref(),
+            Some("npm run 'dev server'\r")
+        );
+        assert_eq!(
+            input(false, None, false, Some(&command), policy(Prefill, Off)),
+            None
+        );
+        assert_eq!(
+            input(
+                false,
+                Some(&plan),
+                true,
+                Some(&command),
+                policy(Prefill, Run)
+            )
+            .as_deref(),
+            Some("codex resume 'it'\\''s-1'"),
+            "a planned agent resume is prefilled and wins over the launch command"
+        );
+        assert_eq!(
+            input(false, None, true, Some(&command), policy(Off, Run)),
+            None,
+            "an agent pane without a plan never replays its launch command"
+        );
+        assert_eq!(
+            input(true, Some(&plan), true, Some(&command), policy(Run, Run)),
+            None,
+            "imported panes keep their live process"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefilled_agent_restore_starts_a_shell_and_keeps_the_saved_session() {
+        let snapshot = single_pane_snapshot(saved_pane(
+            Some(codex_session()),
+            Some(vec!["codex".into()]),
+        ));
+        let (_workspaces, terminals, runtimes) = restore_with_policy(
+            &snapshot,
+            crate::config::RestoreLaunchPolicy {
+                agents: crate::config::RestoreLaunchMode::Prefill,
+                commands: crate::config::RestoreLaunchMode::Prefill,
+            },
+        );
+
+        let terminal = terminals.values().next().unwrap();
+        assert!(terminal.pending_agent_resume_plan.is_none());
+        assert_eq!(
+            runtimes.len(),
+            1,
+            "a prefilled pane starts its shell right away"
+        );
+        assert_eq!(
+            terminal.detected_agent, None,
+            "the agent has not started, so the pane must not look like an idle agent"
+        );
+        assert_ne!(terminal.state, AgentState::Idle);
+        assert_eq!(
+            terminal
+                .persisted_agent_session
+                .as_ref()
+                .map(|session| session.agent.as_str()),
+            Some("codex"),
+            "the saved session stays available for the next save"
+        );
+        assert_eq!(terminal.launch_argv, Some(vec!["codex".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn cold_restore_keeps_the_launch_command_for_later_saves() {
+        let argv = vec!["npm".to_string(), "run".into(), "dev".into()];
+        let snapshot = single_pane_snapshot(saved_pane(None, Some(argv.clone())));
+        for commands in [
+            crate::config::RestoreLaunchMode::Prefill,
+            crate::config::RestoreLaunchMode::Off,
+        ] {
+            let (_workspaces, terminals, runtimes) = restore_with_policy(
+                &snapshot,
+                crate::config::RestoreLaunchPolicy {
+                    agents: crate::config::RestoreLaunchMode::Prefill,
+                    commands,
+                },
+            );
+            let terminal = terminals.values().next().unwrap();
+            assert_eq!(terminal.launch_argv.as_ref(), Some(&argv), "{commands:?}");
+            assert!(
+                !terminal.respawn_shell_on_exit,
+                "a cold-restored command pane is a plain shell"
+            );
+            assert_eq!(runtimes.len(), 1);
+        }
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn live_handoff_preserves_hook_status_until_next_report() {
@@ -1956,7 +2224,7 @@ mod tests {
                 4096,
                 test_restore_shell(),
                 crate::config::ShellModeConfig::NonLogin,
-                false,
+                test_launch(false),
                 events.clone(),
                 Arc::new(Notify::new()),
                 Arc::new(RenderSignal::new()),
@@ -2059,7 +2327,7 @@ mod tests {
             4096,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            false,
+            test_launch(false),
             events,
             render_notify,
             render_dirty,
@@ -2097,7 +2365,7 @@ mod tests {
             4096,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            false,
+            test_launch(false),
             events,
             render_notify,
             render_dirty,
@@ -2145,7 +2413,7 @@ mod tests {
                 4096,
                 test_restore_shell(),
                 crate::config::ShellModeConfig::NonLogin,
-                false,
+                test_launch(false),
                 events,
                 Arc::new(Notify::new()),
                 Arc::new(RenderSignal::new()),

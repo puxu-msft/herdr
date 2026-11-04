@@ -895,7 +895,11 @@ resume_agents_on_restore = true
         )
         .unwrap();
 
-        assert!(loaded.config.session.resume_agents_on_restore);
+        assert_eq!(loaded.config.session.resume_agents_on_restore, Some(true));
+        assert_eq!(
+            loaded.config.session.restore_launch_policy().agents,
+            crate::config::RestoreLaunchMode::Run
+        );
         assert!(loaded.diagnostics.is_empty());
         assert!(loaded.invalid_sections.is_empty());
     }

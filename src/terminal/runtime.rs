@@ -478,6 +478,14 @@ impl TerminalRuntime {
         self.0.try_send_bytes(bytes)
     }
 
+    pub fn write_when_line_editor_ready(
+        &self,
+        bytes: Bytes,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<()> {
+        self.0.write_when_line_editor_ready(bytes, timeout)
+    }
+
     pub(crate) fn validate_input_submission(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.0.validate_input_submission(bytes)
     }

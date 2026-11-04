@@ -1642,6 +1642,32 @@ impl PaneRuntimeIo {
         }
     }
 
+    fn write_when_line_editor_ready(
+        &self,
+        bytes: Bytes,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            PaneRuntimeIo::Actor(actor) => actor.write_when_line_editor_ready(bytes, timeout),
+            // ConPTY exposes no terminal modes, so the input is queued right away.
+            #[cfg(not(unix))]
+            PaneRuntimeIo::Actor(actor) => {
+                let _ = timeout;
+                actor
+                    .try_write_user_input(bytes)
+                    .map_err(|err| std::io::Error::other(err.to_string()))
+            }
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { sender, .. } => {
+                let _ = timeout;
+                sender
+                    .try_send(bytes)
+                    .map_err(|err| std::io::Error::other(err.to_string()))
+            }
+        }
+    }
+
     fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.write_terminal_response(response),
@@ -3672,6 +3698,15 @@ impl PaneRuntime {
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.io.try_send_bytes(bytes)
+    }
+
+    /// Queue input for the shell once its line editor is active, so typed-ahead text is not echoed twice.
+    pub fn write_when_line_editor_ready(
+        &self,
+        bytes: Bytes,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<()> {
+        self.io.write_when_line_editor_ready(bytes, timeout)
     }
 
     /// Preflight a complete API command without changing input queue semantics.

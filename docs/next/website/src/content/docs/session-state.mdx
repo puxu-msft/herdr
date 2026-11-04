@@ -72,16 +72,21 @@ History is replayed only when it matches the exact saved layout. History from a 
 
 Some agents can resume their own conversation sessions. Herdr can use official integration-reported session references to restart supported agent panes after a Herdr server restart.
 
-Native agent session restore is enabled by default. Disable it with:
+By default, Herdr starts a shell in each eligible pane, replays its saved screen history, and types the agent's resume command at the prompt without running it. Press Enter to resume the conversation. Choose the behavior with `agent_restore`:
 
 ```toml
 [session]
-resume_agents_on_restore = false
+# "prefill" (default) types the resume command, "run" (alias "resume") runs it, "off" starts a plain shell
+agent_restore = "prefill"
 ```
 
-Herdr resumes panes that reported a native session reference through a current official Herdr integration, and panes whose agent reported its own resume command. See [Add Herdr support to your agent](/docs/add-herdr-support/).
+The older `resume_agents_on_restore` key still works when `agent_restore` is unset: `true` selects `"run"` and `false` selects `"off"`.
 
-After a client attaches and provides terminal size and theme context, Herdr resumes eligible restored agent panes across workspaces and tabs without waiting for each pane to be focused.
+Herdr uses panes that reported a native session reference through a current official Herdr integration, and panes whose agent reported its own resume command. See [Add Herdr support to your agent](/docs/add-herdr-support/).
+
+With `"run"`, Herdr waits until a client attaches and provides terminal size and theme context, then resumes eligible restored agent panes across workspaces and tabs without waiting for each pane to be focused.
+
+Panes that were started with a command, for example through the `layout.apply` socket API method with a `command`, keep that command across restarts. `command_restore` chooses what happens to it: `"prefill"` (default) types it at the prompt, `"run"` runs it, and `"off"` starts a plain shell. The command stays saved until the pane closes.
 
 Native session restore requires these Herdr integration versions or newer:
 
@@ -110,7 +115,7 @@ Run `herdr integration status` to check installed integration versions. Reinstal
 
 Unsupported, missing, invalid, duplicated, or stale session references restore as normal shells in the saved pane directory.
 
-If native agent session restore applies to a pane, Herdr resumes the agent session instead of replaying saved pane history for that pane.
+With `agent_restore = "run"`, a pane whose agent session is resumed does not replay its saved pane history. Prefilled panes replay it.
 
 ## Live handoff
 

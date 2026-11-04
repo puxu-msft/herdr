@@ -59,6 +59,16 @@ pub(crate) fn classify_child_exit(status: &portable_pty::ExitStatus) -> super::C
     }
 }
 
+/// Whether the program reading the terminal runs its own line editor: canonical mode and local echo are both off, as readline, zle, and fish set them before drawing a prompt. Input written before that point is echoed by the terminal and then redrawn by the editor.
+pub(crate) fn tty_line_editor_active(tty_fd: std::os::fd::RawFd) -> Option<bool> {
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    if unsafe { libc::tcgetattr(tty_fd, termios.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let termios = unsafe { termios.assume_init() };
+    Some(termios.c_lflag & (libc::ICANON | libc::ECHO) == 0)
+}
+
 pub(crate) fn read_fd(fd: std::os::fd::RawFd, data: &mut [u8]) -> std::io::Result<usize> {
     let result = unsafe { libc::read(fd, data.as_mut_ptr().cast(), data.len()) };
     if result < 0 {

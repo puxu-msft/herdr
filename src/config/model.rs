@@ -265,9 +265,12 @@ pub struct TerminalConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct SessionConfig {
-    /// Resume supported AI-agent panes into their native conversation sessions
-    /// when restoring a Herdr session. Default: true.
-    pub resume_agents_on_restore: bool,
+    /// Compatibility key: true runs saved agent resume commands and false starts plain shells. `agent_restore` takes precedence. Unset by default.
+    pub resume_agents_on_restore: Option<bool>,
+    /// How restored agent panes reuse their saved native session. Default: "prefill".
+    pub agent_restore: Option<RestoreLaunchMode>,
+    /// How restored panes that were started with a command reuse it. Default: "prefill".
+    pub command_restore: RestoreLaunchMode,
     /// Milliseconds between automatic agent restores. Zero disables spacing.
     pub startup_per_agent_delay_ms: u32,
 }
@@ -275,10 +278,47 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            resume_agents_on_restore: true,
+            resume_agents_on_restore: None,
+            agent_restore: None,
+            command_restore: RestoreLaunchMode::Prefill,
             startup_per_agent_delay_ms: 100,
         }
     }
+}
+
+impl SessionConfig {
+    pub fn restore_launch_policy(&self) -> RestoreLaunchPolicy {
+        let legacy_agents = match self.resume_agents_on_restore {
+            Some(true) => RestoreLaunchMode::Run,
+            Some(false) => RestoreLaunchMode::Off,
+            None => RestoreLaunchMode::Prefill,
+        };
+        RestoreLaunchPolicy {
+            agents: self.agent_restore.unwrap_or(legacy_agents),
+            commands: self.command_restore,
+        }
+    }
+}
+
+/// What a restored pane does with the command it ran before a server restart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreLaunchMode {
+    /// Type the command at the shell prompt without running it.
+    #[default]
+    Prefill,
+    /// Run the command again.
+    #[serde(alias = "resume")]
+    Run,
+    /// Start a plain shell in the saved directory.
+    Off,
+}
+
+/// Restore behavior resolved from the `[session]` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreLaunchPolicy {
+    pub agents: RestoreLaunchMode,
+    pub commands: RestoreLaunchMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
@@ -1446,9 +1486,13 @@ new_cwd = "~/Projects"
     }
 
     #[test]
-    fn resume_agents_on_restore_defaults_on_and_parses() {
+    fn resume_agents_on_restore_is_unset_by_default_and_parses() {
         let default_config = Config::default();
-        assert!(default_config.session.resume_agents_on_restore);
+        assert_eq!(default_config.session.resume_agents_on_restore, None);
+        assert_eq!(
+            default_config.session.restore_launch_policy().agents,
+            RestoreLaunchMode::Prefill
+        );
         assert_eq!(default_config.session.startup_per_agent_delay_ms, 100);
 
         let toml = r#"
@@ -1457,7 +1501,11 @@ resume_agents_on_restore = false
 startup_per_agent_delay_ms = 0
 "#;
         let config: Config = toml::from_str(toml).unwrap();
-        assert!(!config.session.resume_agents_on_restore);
+        assert_eq!(config.session.resume_agents_on_restore, Some(false));
+        assert_eq!(
+            config.session.restore_launch_policy().agents,
+            RestoreLaunchMode::Off
+        );
         assert_eq!(config.session.startup_per_agent_delay_ms, 0);
     }
 
@@ -2054,6 +2102,41 @@ headless_rows = 50
 
         let config: Config = toml::from_str("[experimental]\npane_history = false\n").unwrap();
         assert!(!config.experimental.pane_history);
+    }
+
+    #[test]
+    fn restore_launch_policy_defaults_to_prefill_and_honors_the_legacy_key() {
+        use RestoreLaunchMode::{Off, Prefill, Run};
+        assert_eq!(
+            SessionConfig::default().restore_launch_policy(),
+            RestoreLaunchPolicy {
+                agents: Prefill,
+                commands: Prefill
+            }
+        );
+        for (session, agents, commands) in [
+            ("resume_agents_on_restore = true", Run, Prefill),
+            ("resume_agents_on_restore = false", Off, Prefill),
+            ("agent_restore = \"resume\"", Run, Prefill),
+            (
+                "agent_restore = \"off\"\nresume_agents_on_restore = true",
+                Off,
+                Prefill,
+            ),
+            ("command_restore = \"run\"", Prefill, Run),
+            (
+                "command_restore = \"off\"\nagent_restore = \"run\"",
+                Run,
+                Off,
+            ),
+        ] {
+            let config: Config = toml::from_str(&format!("[session]\n{session}\n")).unwrap();
+            assert_eq!(
+                config.session.restore_launch_policy(),
+                RestoreLaunchPolicy { agents, commands },
+                "{session}"
+            );
+        }
     }
 
     #[test]

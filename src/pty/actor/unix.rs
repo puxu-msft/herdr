@@ -16,6 +16,8 @@ use crate::pty::fd;
 // timeout is only a fallback for missed wakes; PTY and wake readiness drive
 // normal responsiveness.
 const ACTOR_IDLE_POLL_MS: i32 = 1000;
+/// How often a pending write rechecks whether the terminal's line editor is active.
+const LINE_EDITOR_POLL_MS: i32 = 50;
 const ACTOR_COMMAND_BUFFER: usize = 1024;
 const HANDOFF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -85,6 +87,7 @@ enum PtyIoControlCommand {
     BeginHandoff(std_mpsc::Sender<std::io::Result<()>>),
     DuplicateForHandoff(std_mpsc::Sender<std::io::Result<RawFd>>),
     ForegroundProcessGroup(std_mpsc::Sender<Option<u32>>),
+    WriteWhenLineEditorReady { bytes: Bytes, deadline: Instant },
     RollbackHandoff(std_mpsc::Sender<std::io::Result<()>>),
     ReleaseAfterCommit(std_mpsc::Sender<std::io::Result<()>>),
     Shutdown,
@@ -313,6 +316,22 @@ impl PtyIoActorHandle {
         reply_rx.recv_timeout(Duration::from_secs(1)).ok()?
     }
 
+    /// Queue input for the program reading the terminal once its line editor is active, or once `timeout` passes. Writing earlier makes the terminal echo the input before the editor redraws it.
+    pub(crate) fn write_when_line_editor_ready(
+        &self,
+        bytes: Bytes,
+        timeout: Duration,
+    ) -> std::io::Result<()> {
+        self.control_tx
+            .send(PtyIoControlCommand::WriteWhenLineEditorReady {
+                bytes,
+                deadline: Instant::now() + timeout,
+            })
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed"))?;
+        self.wake_actor();
+        Ok(())
+    }
+
     pub(crate) fn rollback_handoff(&self) -> std::io::Result<()> {
         let (reply_tx, reply_rx) = std_mpsc::channel();
         self.control_tx
@@ -423,6 +442,7 @@ impl PtyIoActor {
             current_write_offset: 0,
             active_submission: None,
             pending_handoff: None,
+            pending_line_editor_write: None,
             wake_read_fd: wake_pipe.read_fd,
             controls,
             response_order,
@@ -457,6 +477,7 @@ struct PtyIoActorRunner {
     current_write_offset: usize,
     active_submission: Option<ActiveSubmission>,
     pending_handoff: Option<std_mpsc::Sender<std::io::Result<()>>>,
+    pending_line_editor_write: Option<(Bytes, Instant)>,
     wake_read_fd: OwnedFd,
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
@@ -491,6 +512,18 @@ enum SubmissionPhase {
 }
 
 impl PtyIoActorRunner {
+    fn release_line_editor_write(&mut self) {
+        let Some((_, deadline)) = &self.pending_line_editor_write else {
+            return;
+        };
+        let ready = crate::platform::tty_line_editor_active(self.file.as_raw_fd()) == Some(true);
+        if ready || Instant::now() >= *deadline {
+            if let Some((bytes, _)) = self.pending_line_editor_write.take() {
+                self.enqueue_write(bytes);
+            }
+        }
+    }
+
     fn enqueue_write(&mut self, bytes: Bytes) {
         if !bytes.is_empty() {
             self.pending_writes.push_back(PendingWrite {
@@ -518,6 +551,7 @@ impl PtyIoActorRunner {
             }
 
             self.apply_pending_controls();
+            self.release_line_editor_write();
 
             if !self.pending_writes.is_empty() {
                 match self.flush_pending_writes_once() {
@@ -697,6 +731,11 @@ impl PtyIoActorRunner {
                 let result =
                     crate::platform::foreground_process_group_id_for_tty_fd(self.file.as_raw_fd());
                 let _ = reply.send(result);
+            }
+            PtyIoControlCommand::WriteWhenLineEditorReady { bytes, deadline } => {
+                if self.state == ActorState::Running {
+                    self.pending_line_editor_write = Some((bytes, deadline));
+                }
             }
             PtyIoControlCommand::RollbackHandoff(reply) => {
                 self.pending_handoff.take();
@@ -905,6 +944,15 @@ impl PtyIoActorRunner {
     }
 
     fn poll_timeout_ms(&self) -> i32 {
+        let timeout = self.submission_poll_timeout_ms();
+        if self.pending_line_editor_write.is_some() {
+            timeout.min(LINE_EDITOR_POLL_MS)
+        } else {
+            timeout
+        }
+    }
+
+    fn submission_poll_timeout_ms(&self) -> i32 {
         let Some(ActiveSubmission {
             phase: SubmissionPhase::WaitingUntil(deadline),
             ..
@@ -1094,6 +1142,108 @@ mod tests {
         (handle, peer, read_rx)
     }
 
+    fn actor_with_pty() -> (PtyIoActorHandle, std::fs::File, std_mpsc::Receiver<Bytes>) {
+        let (mut master, mut slave) = (0, 0);
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0, "openpty");
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let (read_tx, read_rx) = std_mpsc::channel();
+        let config = PtyIoActorConfig {
+            pane_id: 1,
+            master_fd: master,
+            initially_quiesced: false,
+            on_read: Box::new(move |bytes| {
+                let _ = read_tx.send(Bytes::copy_from_slice(bytes));
+                PtyReadResult::empty()
+            }),
+            on_reader_exit: None,
+        };
+        (
+            PtyIoActor::spawn(config).expect("actor spawn"),
+            slave,
+            read_rx,
+        )
+    }
+
+    fn set_line_editor_active(tty: &std::fs::File, active: bool) {
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(tty.as_raw_fd(), termios.as_mut_ptr()) },
+            0
+        );
+        let mut termios = unsafe { termios.assume_init() };
+        if active {
+            termios.c_lflag &= !(libc::ICANON | libc::ECHO);
+        } else {
+            termios.c_lflag |= libc::ICANON | libc::ECHO;
+        }
+        assert_eq!(
+            unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &termios) },
+            0
+        );
+    }
+
+    #[test]
+    fn line_editor_write_waits_for_its_deadline_while_the_terminal_echoes() {
+        let (handle, slave, echoes) = actor_with_pty();
+        set_line_editor_active(&slave, false);
+        let started = Instant::now();
+
+        handle
+            .write_when_line_editor_ready(
+                Bytes::from_static(b"prefill"),
+                Duration::from_millis(400),
+            )
+            .unwrap();
+
+        assert!(
+            echoes.recv_timeout(Duration::from_millis(200)).is_err(),
+            "nothing may reach a canonical terminal before the deadline"
+        );
+        let mut echoed = Vec::new();
+        while !echoed.windows(7).any(|window| window == b"prefill") {
+            let chunk = echoes
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the input is written once the deadline passes");
+            echoed.extend_from_slice(&chunk);
+        }
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        handle.shutdown();
+        drop(slave);
+    }
+
+    #[test]
+    fn line_editor_write_is_released_once_the_editor_is_active() {
+        let (handle, mut slave, _echoes) = actor_with_pty();
+        set_line_editor_active(&slave, true);
+
+        handle
+            .write_when_line_editor_ready(Bytes::from_static(b"prefill"), Duration::from_secs(30))
+            .unwrap();
+
+        let mut received = Vec::new();
+        while received.len() < 7 {
+            assert!(
+                crate::platform::poll_fd_readable(slave.as_raw_fd(), 2000).unwrap(),
+                "an active line editor receives the input without waiting for the deadline"
+            );
+            let mut buffer = [0; 16];
+            let read = slave.read(&mut buffer).unwrap();
+            received.extend_from_slice(&buffer[..read]);
+        }
+        assert_eq!(received, b"prefill");
+        handle.shutdown();
+    }
+
     fn actor_runner_for_unit_test() -> (PtyIoActorRunner, UnixStream) {
         let (actor_socket, peer) = UnixStream::pair().expect("socket pair");
         actor_socket
@@ -1113,6 +1263,7 @@ mod tests {
             current_write_offset: 0,
             active_submission: None,
             pending_handoff: None,
+            pending_line_editor_write: None,
             wake_read_fd: wake_pipe.read_fd,
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
@@ -1709,6 +1860,7 @@ mod tests {
             current_write_offset: 0,
             active_submission: None,
             pending_handoff: None,
+            pending_line_editor_write: None,
             wake_read_fd: wake_pipe.read_fd,
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
@@ -1846,6 +1998,7 @@ mod tests {
             current_write_offset: 0,
             active_submission: None,
             pending_handoff: None,
+            pending_line_editor_write: None,
             wake_read_fd: fd::create_wake_pipe().expect("wake pipe").read_fd,
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),

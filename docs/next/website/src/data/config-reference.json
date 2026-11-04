@@ -1431,10 +1431,32 @@
       "title": "Session",
       "keys": [
         {
+          "key": "session.agent_restore",
+          "type": "enum",
+          "default": "\"prefill\"",
+          "description": "How restored agent panes reuse their saved native session: \"prefill\" types the resume command at the prompt without running it, \"run\" (alias \"resume\") runs it, \"off\" starts a plain shell.",
+          "values": [
+            "prefill",
+            "run",
+            "off"
+          ]
+        },
+        {
+          "key": "session.command_restore",
+          "type": "enum",
+          "default": "\"prefill\"",
+          "description": "How restored panes that were started with a command reuse it: \"prefill\" types it at the prompt, \"run\" runs it, \"off\" starts a plain shell.",
+          "values": [
+            "prefill",
+            "run",
+            "off"
+          ]
+        },
+        {
           "key": "session.resume_agents_on_restore",
           "type": "boolean",
-          "default": "true",
-          "description": "Resume supported AI-agent panes into their native conversation sessions when restoring a Herdr session."
+          "default": "unset",
+          "description": "Compatibility key used when agent_restore is unset: true selects \"run\" and false selects \"off\"."
         },
         {
           "key": "session.startup_per_agent_delay_ms",
