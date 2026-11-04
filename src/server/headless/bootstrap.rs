@@ -177,19 +177,16 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
                 "test handoff import failure after restored",
             ));
         }
-        wait_for_old_public_sockets_to_close(Duration::from_secs(5))?;
-
-        let api_server = api::start_server_with_stop_control(
-            api_tx.clone(),
-            event_hub.clone(),
-            server_stop.clone(),
-        )?;
-        let mut server = HeadlessServer::new(
+        let (api_server, client_listener) =
+            publish_handoff_sockets(&api_tx, &event_hub, &server_stop)?;
+        let mut server = HeadlessServer::with_client_listener(
             app,
             &loaded_config.diagnostics,
             Some(api_tx.clone()),
             Some(api_server),
             server_stop,
+            client_listener,
+            client_socket_path(),
         )?;
         // Carried across before any client attaches, so the first title sent is
         // the override rather than the configured one it replaced.
@@ -200,6 +197,9 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             .set(received.manifest.host_shutdown_intent);
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
+        if std::env::var("HERDR_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_committed") {
+            return Err(io::Error::other("test handoff import failure after commit"));
+        }
         server.app.assume_handoff_ownership();
         server.app.unpause_handoff_readers();
         server.pending_handoff_repaint_nudge = true;
@@ -215,6 +215,41 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     rt.shutdown_timeout(Duration::from_millis(100));
     crate::logging::shutdown("server");
     result
+}
+
+/// Take over the old server's public sockets in place, so their paths never go missing and no other server can claim them mid-handoff. An older server removes its sockets itself; when the in-place takeover fails, wait for that and bind normally.
+#[cfg(unix)]
+fn publish_handoff_sockets(
+    api_tx: &api::ApiRequestSender,
+    event_hub: &api::EventHub,
+    server_stop: &crate::server::shutdown::ServerStop,
+) -> io::Result<(api::ServerHandle, LocalListener)> {
+    let client_path = client_socket_path();
+    let replaced = api::start_server_replacing_live_socket(
+        api_tx.clone(),
+        event_hub.clone(),
+        server_stop.clone(),
+    )
+    .and_then(|api_server| {
+        let listener = crate::server::socket_paths::bind_public_socket_replacing(&client_path)?;
+        Ok((api_server, listener))
+    });
+    match replaced {
+        Ok(sockets) => Ok(sockets),
+        Err(err) => {
+            warn!(err = %err, "could not take over the old server's sockets in place; waiting for it to release them");
+            wait_for_old_public_sockets_to_close(Duration::from_secs(5))?;
+            let api_server = api::start_server_with_stop_control(
+                api_tx.clone(),
+                event_hub.clone(),
+                server_stop.clone(),
+            )?;
+            prepare_socket_path(&client_path)?;
+            let listener = bind_local_listener(&client_path)?;
+            restrict_socket_permissions(&client_path)?;
+            Ok((api_server, listener))
+        }
+    }
 }
 
 #[cfg(not(unix))]

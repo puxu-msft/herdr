@@ -69,6 +69,12 @@ pub(crate) fn prepare_socket_path(path: &Path) -> io::Result<()> {
     })
 }
 
+/// Bind a public socket for a live handoff import, replacing the old server's socket in place.
+#[cfg(unix)]
+pub(crate) fn bind_public_socket_replacing(path: &Path) -> io::Result<crate::ipc::LocalListener> {
+    crate::ipc::bind_local_listener_replacing(path, SOCKET_PERMISSION_MODE)
+}
+
 /// Restricts socket file permissions to owner-only (0o600).
 pub(crate) fn restrict_socket_permissions(path: &Path) -> io::Result<()> {
     crate::ipc::restrict_socket_permissions(path, SOCKET_PERMISSION_MODE)

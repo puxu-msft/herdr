@@ -96,6 +96,26 @@ pub(crate) fn connect_local_stream_cancellable(
     }
 }
 
+/// Bind a listener and atomically put it at `path`, replacing any socket file there, live or not. The path never goes missing, so a connecting client always reaches one of the two listeners.
+#[cfg(unix)]
+pub(crate) fn bind_local_listener_replacing(path: &Path, mode: u32) -> io::Result<LocalListener> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(format!(".h{}", std::process::id()));
+    let staging = std::path::PathBuf::from(staging);
+    let _ = fs::remove_file(&staging);
+    let listener = bind_local_listener(&staging)?;
+    let published =
+        restrict_socket_permissions(&staging, mode).and_then(|()| fs::rename(&staging, path));
+    if let Err(err) = published {
+        let _ = fs::remove_file(&staging);
+        return Err(err);
+    }
+    Ok(listener)
+}
+
 pub(crate) fn bind_local_listener(path: &Path) -> io::Result<LocalListener> {
     #[cfg(unix)]
     {
@@ -377,6 +397,68 @@ mod tests {
     use interprocess::local_socket::traits::Listener as _;
     #[cfg(windows)]
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    fn replacing_bind_test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_bind_moves_a_live_socket_path_to_the_new_listener() {
+        use interprocess::local_socket::{traits::Listener as _, ListenerNonblockingMode};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = replacing_bind_test_dir("replace-live");
+        let path = dir.join("s.sock");
+        let old = bind_local_listener(&path).unwrap();
+        let old_identity = socket_file_identity(&path).unwrap();
+
+        let new = bind_local_listener_replacing(&path, 0o600).unwrap();
+
+        assert_ne!(socket_file_identity(&path).unwrap(), old_identity);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "only the published socket remains"
+        );
+        let _client = connect_local_stream(&path).unwrap();
+        new.set_nonblocking(ListenerNonblockingMode::Neither)
+            .unwrap();
+        assert!(
+            new.accept().is_ok(),
+            "new connections reach the replacement"
+        );
+        old.set_nonblocking(ListenerNonblockingMode::Accept)
+            .unwrap();
+        assert_eq!(old.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(old);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_bind_publishes_a_missing_socket_path() {
+        let dir = replacing_bind_test_dir("replace-missing");
+        let path = dir.join("nested").join("s.sock");
+
+        let _listener = bind_local_listener_replacing(&path, 0o600).unwrap();
+
+        assert!(connect_local_stream(&path).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn stale_socket_connect_errors_keep_unix_would_block_strict() {

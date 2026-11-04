@@ -19,7 +19,7 @@ use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestS
 use crate::ipc::{
     bind_local_listener, is_connection_closed_error, local_stream_peer_closed,
     poll_local_stream_read, remove_socket_file_if_owned, set_local_stream_polling,
-    socket_file_identity, LocalStream, LocalStreamRead, SocketFileIdentity,
+    socket_file_identity, LocalListener, LocalStream, LocalStreamRead, SocketFileIdentity,
 };
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
@@ -57,6 +57,12 @@ impl ServerHandle {
     pub(crate) fn remove_socket_file_if_owned(&self) -> std::io::Result<()> {
         remove_socket_file_if_owned(&self.path, &self.identity)
     }
+
+    /// Whether another server has put its own socket at this server's path.
+    #[cfg(unix)]
+    pub(crate) fn socket_replaced(&self) -> bool {
+        socket_file_identity(&self.path).is_ok_and(|identity| identity != self.identity)
+    }
 }
 
 pub(crate) fn start_server_with_stop_control(
@@ -64,7 +70,13 @@ pub(crate) fn start_server_with_stop_control(
     event_hub: EventHub,
     server_stop: ServerStop,
 ) -> std::io::Result<ServerHandle> {
-    start_server_inner(api_tx, event_hub, default_capabilities(), Some(server_stop))
+    start_server_inner(
+        api_tx,
+        event_hub,
+        default_capabilities(),
+        Some(server_stop),
+        false,
+    )
 }
 
 fn default_capabilities() -> Option<ServerCapabilities> {
@@ -78,17 +90,44 @@ fn default_capabilities() -> Option<ServerCapabilities> {
     })
 }
 
+/// Start the API server for a live handoff import, taking over the old server's socket path in place.
+#[cfg(unix)]
+pub(crate) fn start_server_replacing_live_socket(
+    api_tx: ApiRequestSender,
+    event_hub: EventHub,
+    server_stop: ServerStop,
+) -> std::io::Result<ServerHandle> {
+    start_server_inner(
+        api_tx,
+        event_hub,
+        default_capabilities(),
+        Some(server_stop),
+        true,
+    )
+}
+
+fn bind_api_listener(path: &Path, replace_live_socket: bool) -> std::io::Result<LocalListener> {
+    #[cfg(unix)]
+    if replace_live_socket {
+        return crate::ipc::bind_local_listener_replacing(path, SOCKET_PERMISSION_MODE);
+    }
+    #[cfg(not(unix))]
+    let _ = replace_live_socket;
+    prepare_socket_path(path)?;
+    let listener = bind_local_listener(path)?;
+    restrict_socket_permissions(path)?;
+    Ok(listener)
+}
+
 fn start_server_inner(
     api_tx: ApiRequestSender,
     event_hub: EventHub,
     mut capabilities: Option<ServerCapabilities>,
     server_stop: Option<ServerStop>,
+    replace_live_socket: bool,
 ) -> std::io::Result<ServerHandle> {
     let path = socket_path();
-    prepare_socket_path(&path)?;
-
-    let listener = bind_local_listener(&path)?;
-    restrict_socket_permissions(&path)?;
+    let listener = bind_api_listener(&path, replace_live_socket)?;
     let identity = socket_file_identity(&path)?;
     info!(path = %path.display(), "api server listening");
 
@@ -1220,7 +1259,7 @@ mod tests {
         let (api_tx, _api_rx) = mpsc::unbounded_channel();
 
         crate::thread_spawn::test_hook::fail_next_spawns(1);
-        let result = start_server_inner(api_tx, EventHub::default(), None, None);
+        let result = start_server_inner(api_tx, EventHub::default(), None, None, false);
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
 
         assert!(result.is_err());

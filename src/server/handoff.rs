@@ -209,22 +209,48 @@ pub(crate) fn report_committed(stream: &mut UnixStream) -> io::Result<()> {
     stream.flush()
 }
 
+/// Whether the import server confirmed that it owns the panes.
 #[cfg(unix)]
-pub(crate) fn wait_owned_ack(stream: &mut UnixStream) {
+pub(crate) fn wait_owned_ack(stream: &mut UnixStream) -> bool {
     if let Err(err) = stream.set_read_timeout(Some(OWNED_ACK_TIMEOUT)) {
         warn!(err = %err, "failed to set handoff ownership ack timeout");
-        return;
+        return false;
     }
     match read_line_unbuffered(&mut *stream) {
-        Ok(owned) if owned.trim_end() == "owned" => {}
+        Ok(owned) if owned.trim_end() == "owned" => true,
         Ok(other) => {
             warn!(
                 response = %other.trim_end(),
                 "handoff import sent unexpected ownership ack after commit"
             );
+            false
         }
         Err(err) => {
             warn!(err = %err, "handoff import ownership ack was not received after commit");
+            false
+        }
+    }
+}
+
+/// Whether the import server has exited, allowing `grace` for it to finish exiting after its handoff stream closed.
+#[cfg(unix)]
+pub(crate) fn import_child_exited(child: &mut Child, grace: Duration) -> bool {
+    let pid = child.id();
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                warn!(pid, status = %status, "handoff import server exited before taking ownership");
+                return true;
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => return false,
+            Err(err) => {
+                warn!(pid, err = %err, "failed to inspect handoff import server after commit");
+                return false;
+            }
         }
     }
 }

@@ -20,6 +20,13 @@ pub(super) fn wait_for_live_handoff_response_write(
     }
 }
 
+/// How long the old server waits for a current replacement to take over its sockets before releasing them for an older one, which waits up to five seconds.
+#[cfg(unix)]
+const PUBLIC_SOCKET_TAKEOVER_GRACE: Duration = Duration::from_secs(2);
+/// How long a replacement that missed its ownership ack may take to finish exiting.
+#[cfg(unix)]
+const IMPORT_EXIT_GRACE: Duration = Duration::from_secs(1);
+
 impl HeadlessServer {
     #[cfg(unix)]
     pub(super) fn perform_live_handoff(
@@ -173,9 +180,17 @@ impl HeadlessServer {
             return Err(err);
         }
 
+        // A current import server takes over both paths in place right after reporting restored, so they never go missing. An older one waits for these sockets to disappear instead.
+        let taken_over = self.wait_for_public_socket_takeover(PUBLIC_SOCKET_TAKEOVER_GRACE);
+        if !taken_over {
+            info!(
+                "replacement server did not take over the public sockets in place; releasing them"
+            );
+        }
+        // Owned removal leaves a path the replacement server already took over alone.
         if let Some(api_server) = &self.api_server {
             let _ = api_server.remove_socket_file_if_owned();
-        } else {
+        } else if !taken_over {
             let _ = std::fs::remove_file(crate::api::socket_path());
         }
         let _ = remove_socket_file_if_owned(&self.client_socket_path, &self.client_socket_identity);
@@ -212,6 +227,22 @@ impl HeadlessServer {
             return Err(err);
         }
 
+        // Keep the panes until the replacement confirms ownership. If it died after the commit, nobody else holds them.
+        if !crate::server::handoff::wait_owned_ack(&mut stream)
+            && crate::server::handoff::import_child_exited(&mut import_child, IMPORT_EXIT_GRACE)
+        {
+            let restored = self.wait_then_restore_public_sockets_after_failed_handoff();
+            self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+            return Err(match restored {
+                Ok(()) => io::Error::other(
+                    "handoff replacement server exited before taking ownership; the old server kept the panes",
+                ),
+                Err(err) => io::Error::other(format!(
+                    "handoff replacement server exited before taking ownership; old server could not restore public sockets: {err}"
+                )),
+            });
+        }
+
         for (terminal_id, runtime) in self.app.terminal_runtimes.drain_for_handoff() {
             if !pane_by_terminal.contains_key(&terminal_id) {
                 continue;
@@ -219,9 +250,33 @@ impl HeadlessServer {
             debug!(terminal = %terminal_id, "preserving pane runtime for handoff");
             runtime.preserve_for_handoff();
         }
-        crate::server::handoff::wait_owned_ack(&mut stream);
 
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn public_sockets_replaced(&self) -> bool {
+        let api_replaced = self
+            .api_server
+            .as_ref()
+            .is_none_or(api::ServerHandle::socket_replaced);
+        let client_replaced = socket_file_identity(&self.client_socket_path)
+            .is_ok_and(|identity| identity != self.client_socket_identity);
+        api_replaced && client_replaced
+    }
+
+    #[cfg(unix)]
+    fn wait_for_public_socket_takeover(&self, grace: Duration) -> bool {
+        let deadline = Instant::now() + grace;
+        loop {
+            if self.public_sockets_replaced() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub(super) fn finish_live_handoff_shutdown(&mut self) {

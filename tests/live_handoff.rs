@@ -857,6 +857,60 @@ fn live_handoff_preserves_named_session_socket_paths() {
 }
 
 #[test]
+fn live_handoff_keeps_public_socket_paths_present_throughout() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let session_dir = config_home.join("herdr-dev/sessions/work");
+    let api_socket = session_dir.join("herdr.sock");
+    let client_socket = session_dir.join("herdr-client.sock");
+
+    let spawned = spawn_named_session_server(&config_home, &runtime_dir, "work");
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    wait_for_socket(&client_socket, Duration::from_secs(5));
+    register_runtime_dir(&runtime_dir);
+
+    // A missing path is the window in which another `herdr` would start a second server for this session.
+    let watching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watcher = {
+        let watching = watching.clone();
+        let paths = [api_socket.clone(), client_socket.clone()];
+        std::thread::spawn(move || {
+            let mut missing = Vec::new();
+            while watching.load(std::sync::atomic::Ordering::Acquire) {
+                for path in &paths {
+                    if std::fs::symlink_metadata(path).is_err() {
+                        missing.push(path.clone());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            missing
+        })
+    };
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+    watching.store(false, std::sync::atomic::Ordering::Release);
+    let missing = watcher.join().unwrap();
+    assert!(
+        missing.is_empty(),
+        "public socket paths went missing during handoff: {missing:?}"
+    );
+
+    let _ = request(
+        &api_socket,
+        serde_json::json!({"id":"test:stop","method":"server.stop","params":{}}),
+    );
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn live_handoff_ignores_leaked_default_socket_env_for_named_session() {
     let _lock = test_lock();
     let base = unique_test_dir();
@@ -2117,4 +2171,9 @@ fn live_handoff_import_failure_rolls_back_old_server_at(failure_point: &str) {
 #[test]
 fn live_handoff_after_restored_failure_rolls_back_old_server() {
     live_handoff_import_failure_rolls_back_old_server_at("after_restored");
+}
+
+#[test]
+fn live_handoff_import_exit_after_commit_keeps_panes_in_old_server() {
+    live_handoff_import_failure_rolls_back_old_server_at("after_committed");
 }

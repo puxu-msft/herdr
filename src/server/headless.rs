@@ -325,12 +325,32 @@ impl HeadlessServer {
         api_server: Option<api::ServerHandle>,
         server_stop: ServerStop,
     ) -> io::Result<Self> {
-        let should_quit = server_stop.flag().clone();
         let client_path = client_socket_path();
         prepare_socket_path(&client_path)?;
-
         let listener = bind_local_listener(&client_path)?;
         restrict_socket_permissions(&client_path)?;
+        Self::with_client_listener(
+            app,
+            config_diagnostics,
+            api_tx,
+            api_server,
+            server_stop,
+            listener,
+            client_path,
+        )
+    }
+
+    /// Build the server around a client socket that is already bound at `client_path`.
+    pub(crate) fn with_client_listener(
+        app: app::App,
+        config_diagnostics: &[String],
+        api_tx: Option<api::ApiRequestSender>,
+        api_server: Option<api::ServerHandle>,
+        server_stop: ServerStop,
+        listener: LocalListener,
+        client_path: PathBuf,
+    ) -> io::Result<Self> {
+        let should_quit = server_stop.flag().clone();
         let client_socket_identity = socket_file_identity(&client_path)?;
         info!(path = %client_path.display(), "client protocol socket listening");
 
