@@ -101,6 +101,22 @@ impl SessionWriter {
         }
     }
 
+    /// Save state captured while the server unwinds from a panic. The panicking code may have left that state half-updated, so the last saved file is kept as a recovery copy first and nothing is written if that copy fails.
+    pub(crate) fn save_after_panic(
+        &mut self,
+        snapshot: &SessionSnapshot,
+        history: Option<&SessionHistorySnapshot>,
+    ) -> SessionWriteOutcome {
+        if let Err(err) = preserve_existing(&self.path) {
+            crate::logging::session_save_failed(&self.path, &err.to_string());
+            return SessionWriteOutcome {
+                session: Err(err),
+                history: Ok(()),
+            };
+        }
+        self.save(snapshot, history)
+    }
+
     pub(crate) fn clear(&mut self) -> SessionWriteOutcome {
         self.remove_stale_temporaries_once();
         let result = self.preserve_unloaded().and_then(|()| {

@@ -186,6 +186,63 @@ fn completed_handoff_disables_only_old_server_session_persistence() {
     assert!(server.app.policy.background_updates);
 }
 
+fn panic_save_config_home(name: &str) -> std::path::PathBuf {
+    let config_home = std::env::temp_dir().join(format!(
+        "herdr-{name}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::env::set_var("XDG_CONFIG_HOME", &config_home);
+    std::env::remove_var(crate::session::SESSION_ENV_VAR);
+    config_home
+}
+
+fn drop_server_while_panicking(server: HeadlessServer) {
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _server = server;
+        panic!("simulated main loop panic");
+    }));
+    assert!(unwound.is_err());
+}
+
+#[test]
+fn main_loop_panic_saves_the_session_while_unwinding() {
+    let _guard = crate::config::test_config_env_lock().lock().unwrap();
+    let config_home = panic_save_config_home("panic-unwind-save");
+    let mut server = test_headless_server();
+    server.app.policy.persist_session = true;
+    server.app.state.workspaces = vec![crate::workspace::Workspace::test_new("unsaved")];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+
+    drop_server_while_panicking(server);
+
+    let saved = crate::persist::load().expect("panic unwinding should save the session");
+    assert_eq!(saved.workspaces.len(), 1);
+    std::env::remove_var("XDG_CONFIG_HOME");
+    let _ = std::fs::remove_dir_all(config_home);
+}
+
+#[test]
+fn panic_after_completed_handoff_does_not_save() {
+    let _guard = crate::config::test_config_env_lock().lock().unwrap();
+    let config_home = panic_save_config_home("panic-after-handoff");
+    let mut server = test_headless_server();
+    server.app.policy = crate::app::AppPolicy::PRODUCTION;
+    server.app.state.workspaces = vec![crate::workspace::Workspace::test_new("handed off")];
+    server.app.state.ensure_test_terminals();
+    server.finish_live_handoff_shutdown();
+
+    drop_server_while_panicking(server);
+
+    assert!(!crate::session::data_dir().join("session.json").exists());
+    std::env::remove_var("XDG_CONFIG_HOME");
+    let _ = std::fs::remove_dir_all(config_home);
+}
+
 #[test]
 fn default_headless_size_is_effective_without_clients() {
     let server = test_headless_server();

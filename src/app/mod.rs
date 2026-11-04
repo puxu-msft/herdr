@@ -3402,6 +3402,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(config_home);
     }
 
+    fn session_backup_count() -> usize {
+        std::fs::read_dir(crate::session::data_dir().join("session-backups"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn panic_save_keeps_the_last_saved_session_before_overwriting() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let config_home = unique_temp_path("panic-session-save");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        std::env::remove_var(crate::session::SESSION_ENV_VAR);
+
+        let mut app = test_app();
+        app.policy.persist_session = true;
+        app.state.workspaces = vec![Workspace::test_new("saved")];
+        app.state.ensure_test_terminals();
+        app.save_session_now();
+        let saved = std::fs::read(crate::session::data_dir().join("session.json")).unwrap();
+        app.state
+            .workspaces
+            .push(Workspace::test_new("unsaved before panic"));
+        app.state.ensure_test_terminals();
+
+        app.save_session_after_panic();
+
+        assert_eq!(crate::persist::load().unwrap().workspaces.len(), 2);
+        assert_eq!(session_backup_count(), 1);
+        let backup = std::fs::read_dir(crate::session::data_dir().join("session-backups"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read(backup).unwrap(), saved);
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(config_home);
+    }
+
+    #[test]
+    fn panic_save_never_clears_the_saved_session() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let config_home = unique_temp_path("panic-session-empty");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        std::env::remove_var(crate::session::SESSION_ENV_VAR);
+
+        let mut app = test_app();
+        app.policy.persist_session = true;
+        app.state.workspaces = vec![Workspace::test_new("saved")];
+        app.state.ensure_test_terminals();
+        app.save_session_now();
+        app.state.workspaces.clear();
+
+        app.save_session_after_panic();
+
+        assert_eq!(crate::persist::load().unwrap().workspaces.len(), 1);
+        assert_eq!(session_backup_count(), 0);
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(config_home);
+    }
+
     #[test]
     fn background_session_save_reschedules_when_writer_is_busy() {
         let mut app = test_app();

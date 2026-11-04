@@ -8,6 +8,7 @@ pub fn run_server() -> io::Result<()> {
     let handoff_import = args.get(2).map(String::as_str) == Some("--handoff-import");
     let process_context = crate::platform::prepare_server_process(handoff_import);
     init_logging();
+    crate::server::panic_report::install_panic_logging();
     if let Some(warning) = launcher_warning {
         warn!("{warning}");
     }

@@ -3402,6 +3402,21 @@ fn client_pane_input_has_interaction(events: &[protocol::ClientPaneInputEvent]) 
 
 impl Drop for HeadlessServer {
     fn drop(&mut self) {
+        // Runs before the app and its pane runtimes are dropped, so panes are still alive while the session is captured.
+        if std::thread::panicking() {
+            let app = &mut self.app;
+            let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                app.save_session_after_panic();
+            }));
+            if saved.is_err() {
+                tracing::error!(
+                    event = "persist.panic_save",
+                    subsystem = "persist",
+                    outcome = "error",
+                    "session save after a server panic panicked too; keeping the last saved session"
+                );
+            }
+        }
         let staged_files = self
             .clients
             .drain()

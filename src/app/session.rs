@@ -234,13 +234,49 @@ impl App {
         }
         self.save_session_now_with_retries(&SHUTDOWN_SAVE_RETRY_DELAYS);
     }
+
+    /// Last-chance save while the server main loop unwinds from a panic.
+    pub(crate) fn save_session_after_panic(&mut self) {
+        if !self.policy.persist_session
+            || (self.pane_exit_checkpoint_pending && !self.state.session_dirty)
+        {
+            return;
+        }
+        if let Some(thread) = self.session_save_thread.take() {
+            let _ = thread.join();
+        }
+        // An empty in-memory session after a panic is far more likely a half-finished mutation than an intentional close, so never clear the saved file here.
+        let SessionSaveJob::Save { snapshot, history } = self.capture_session_save_job() else {
+            tracing::warn!(
+                event = "persist.panic_save",
+                subsystem = "persist",
+                outcome = "skipped",
+                "server panicked with no workspaces in memory; keeping the last saved session"
+            );
+            return;
+        };
+        let outcome =
+            lock_session_writer(&self.session_writer).save_after_panic(&snapshot, history.as_ref());
+        match outcome.error() {
+            None => tracing::info!(
+                event = "persist.panic_save",
+                subsystem = "persist",
+                outcome = "ok",
+                workspaces = snapshot.workspaces.len(),
+                "saved session after a server panic"
+            ),
+            Some(err) => tracing::error!(
+                event = "persist.panic_save", subsystem = "persist", outcome = "error",
+                err = %err, "could not save session after a server panic"
+            ),
+        }
+    }
 }
 
-fn run_session_save_job(
-    job: SessionSaveJob,
+fn lock_session_writer(
     writer_lock: &std::sync::Mutex<crate::persist::SessionWriter>,
-) -> SessionWriteOutcome {
-    let mut writer = match writer_lock.lock() {
+) -> std::sync::MutexGuard<'_, crate::persist::SessionWriter> {
+    match writer_lock.lock() {
         Ok(writer) => writer,
         Err(poisoned) => {
             // The writer only holds a path and a flag, and every file operation is atomic, so a panic mid-save leaves nothing to repair.
@@ -248,7 +284,14 @@ fn run_session_save_job(
             writer_lock.clear_poison();
             poisoned.into_inner()
         }
-    };
+    }
+}
+
+fn run_session_save_job(
+    job: SessionSaveJob,
+    writer_lock: &std::sync::Mutex<crate::persist::SessionWriter>,
+) -> SessionWriteOutcome {
+    let mut writer = lock_session_writer(writer_lock);
     match job {
         SessionSaveJob::Clear => writer.clear(),
         SessionSaveJob::Save { snapshot, history } => writer.save(&snapshot, history.as_ref()),
