@@ -9,6 +9,32 @@ use super::{SessionHistorySnapshot, SessionSnapshot};
 pub(crate) struct SessionWriter {
     path: PathBuf,
     protect_unloaded: bool,
+    stale_temporaries_checked: bool,
+}
+
+/// Result of one save or clear. History is reported separately so an optional history failure never reclassifies a committed layout.
+#[derive(Debug)]
+pub(crate) struct SessionWriteOutcome {
+    pub(crate) session: io::Result<()>,
+    pub(crate) history: io::Result<()>,
+}
+
+impl SessionWriteOutcome {
+    #[cfg(test)]
+    pub(crate) fn succeeded() -> Self {
+        Self {
+            session: Ok(()),
+            history: Ok(()),
+        }
+    }
+
+    pub(crate) fn is_ok(&self) -> bool {
+        self.session.is_ok() && self.history.is_ok()
+    }
+
+    pub(crate) fn error(&self) -> Option<&io::Error> {
+        self.session.as_ref().err().or(self.history.as_ref().err())
+    }
 }
 
 impl SessionWriter {
@@ -16,6 +42,14 @@ impl SessionWriter {
         Self {
             path: super::io::session_path(),
             protect_unloaded,
+            stale_temporaries_checked: false,
+        }
+    }
+
+    fn remove_stale_temporaries_once(&mut self) {
+        if !self.stale_temporaries_checked {
+            self.stale_temporaries_checked = true;
+            super::io::remove_stale_temporaries(&self.path);
         }
     }
 
@@ -39,39 +73,57 @@ impl SessionWriter {
         &mut self,
         snapshot: &SessionSnapshot,
         history: Option<&SessionHistorySnapshot>,
-    ) {
+    ) -> SessionWriteOutcome {
+        self.remove_stale_temporaries_once();
         let result = self.preserve_unloaded().and_then(|()| {
             self.preserve_snapshot_history();
             super::io::save_to_path(&self.path, snapshot)
         });
         if let Err(err) = result {
             crate::logging::session_save_failed(&self.path, &err.to_string());
-            return;
+            return SessionWriteOutcome {
+                session: Err(err),
+                history: Ok(()),
+            };
         }
         // Optional history failure must not reclassify our committed layout as unloaded.
         self.protect_unloaded = false;
         self.preserve_snapshot_history();
         let history_path = self.path.with_file_name("session-history.json");
-        if let Err(err) = super::io::save_history_to_path(&history_path, history) {
+        let history = super::io::save_history_to_path(&history_path, history);
+        if let Err(err) = &history {
             crate::logging::session_save_failed(&history_path, &err.to_string());
         }
         crate::logging::session_saved(&self.path, snapshot.workspaces.len());
+        SessionWriteOutcome {
+            session: Ok(()),
+            history,
+        }
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) -> SessionWriteOutcome {
+        self.remove_stale_temporaries_once();
         let result = self.preserve_unloaded().and_then(|()| {
             self.preserve_snapshot_history();
             super::io::clear_path(&self.path)
         });
         if let Err(err) = result {
             crate::logging::session_clear_failed(&self.path, &err.to_string());
-            return;
+            return SessionWriteOutcome {
+                session: Err(err),
+                history: Ok(()),
+            };
         }
         let history_path = self.path.with_file_name("session-history.json");
-        if let Err(err) = super::io::clear_path(&history_path) {
+        let history = super::io::clear_path(&history_path);
+        if let Err(err) = &history {
             crate::logging::session_clear_failed(&history_path, &err.to_string());
         }
         crate::logging::session_cleared(&self.path);
+        SessionWriteOutcome {
+            session: Ok(()),
+            history,
+        }
     }
 }
 
@@ -285,6 +337,7 @@ mod tests {
         SessionWriter {
             path: directory.join("session.json"),
             protect_unloaded,
+            stale_temporaries_checked: false,
         }
     }
 
@@ -330,6 +383,7 @@ mod tests {
             writer = SessionWriter {
                 path: writer.path.clone(),
                 protect_unloaded: false,
+                stale_temporaries_checked: false,
             };
         }
         writer.clear();
@@ -413,6 +467,7 @@ mod tests {
         writer = SessionWriter {
             path: writer.path.clone(),
             protect_unloaded: false,
+            stale_temporaries_checked: false,
         };
         changed.workspaces[0].custom_name = Some("after restart".into());
         writer.save(&changed, None);
@@ -552,7 +607,9 @@ mod tests {
     fn repeated_failed_saves_do_not_replace_a_completed_recovery_copy() {
         let mut writer = writer(true);
         std::fs::write(&writer.path, b"original").unwrap();
-        let temporary = writer.path.with_extension("json.tmp");
+        let temporary = writer
+            .path
+            .with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::create_dir(&temporary).unwrap();
         writer.save(&snapshot(), None);
         writer.save(&snapshot(), None);
@@ -633,6 +690,120 @@ mod tests {
         writer.save(&snapshot(), None);
         writer.clear();
         assert_eq!(backups(&writer), vec![vec![2], vec![3], vec![4]]);
+        std::fs::remove_dir_all(writer.path.parent().unwrap()).unwrap();
+    }
+
+    fn own_temporary(writer: &SessionWriter) -> PathBuf {
+        writer
+            .path
+            .with_extension(format!("json.{}.tmp", std::process::id()))
+    }
+
+    #[test]
+    fn save_reports_failure_until_the_obstacle_is_removed() {
+        let mut writer = writer(false);
+        let temporary = own_temporary(&writer);
+        std::fs::create_dir(&temporary).unwrap();
+
+        let failed = writer.save(&snapshot(), None);
+        assert!(failed.session.is_err());
+        assert!(!failed.is_ok());
+        assert!(failed.error().is_some());
+        assert!(!writer.path.exists());
+
+        std::fs::remove_dir(&temporary).unwrap();
+        let retried = writer.save(&snapshot(), None);
+        assert!(retried.is_ok(), "{:?}", retried.error());
+        assert!(writer.path.exists());
+        std::fs::remove_dir_all(writer.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn history_failure_is_reported_without_failing_the_layout() {
+        let mut writer = writer(false);
+        std::fs::create_dir(writer.path.with_file_name("session-history.json")).unwrap();
+
+        let outcome = writer.save(&snapshot(), None);
+
+        assert!(outcome.session.is_ok());
+        assert!(outcome.history.is_err());
+        assert!(!outcome.is_ok());
+        assert!(writer.path.exists());
+        std::fs::remove_dir_all(writer.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn crash_leftover_temporary_does_not_block_saving() {
+        let mut writer = writer(false);
+        let temporary = own_temporary(&writer);
+        std::fs::write(&temporary, b"partial").unwrap();
+
+        let outcome = writer.save(&snapshot(), None);
+
+        assert!(outcome.is_ok(), "{:?}", outcome.error());
+        assert!(!temporary.exists());
+        let saved: SessionSnapshot =
+            serde_json::from_slice(&std::fs::read(&writer.path).unwrap()).unwrap();
+        assert_eq!(saved.workspaces.len(), snapshot().workspaces.len());
+        std::fs::remove_dir_all(writer.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stale_temporaries_from_interrupted_saves_are_removed_on_first_save() {
+        let mut writer = writer(false);
+        let directory = writer.path.parent().unwrap().to_path_buf();
+        let legacy = directory.join("session.json.tmp");
+        let other_process = directory.join("session-history.json.4242.tmp");
+        let in_flight = directory.join("session.json.4343.tmp");
+        let unrelated = directory.join("notes.tmp");
+        for path in [&legacy, &other_process, &in_flight, &unrelated] {
+            std::fs::write(path, b"leftover").unwrap();
+        }
+        for path in [&legacy, &other_process, &unrelated] {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(UNIX_EPOCH))
+                .unwrap();
+        }
+
+        assert!(writer.save(&snapshot(), None).is_ok());
+
+        assert!(!legacy.exists());
+        assert!(!other_process.exists());
+        assert!(
+            in_flight.exists(),
+            "a recent temporary may belong to a live save"
+        );
+        assert!(unrelated.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_session_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut writer = writer(false);
+        let history: SessionHistorySnapshot = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "workspaces": []
+        }))
+        .unwrap();
+
+        assert!(writer.save(&snapshot(), Some(&history)).is_ok());
+
+        for path in [
+            writer.path.clone(),
+            writer.path.with_file_name("session-history.json"),
+        ] {
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{}",
+                path.display()
+            );
+        }
         std::fs::remove_dir_all(writer.path.parent().unwrap()).unwrap();
     }
 

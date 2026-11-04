@@ -3348,6 +3348,7 @@ impl HeadlessServer {
             self.app.run_agent_manifest_update_check();
         }
 
+        self.app.poll_session_save_outcome();
         if self
             .app
             .session_save_deadline

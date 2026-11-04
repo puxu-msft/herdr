@@ -145,7 +145,10 @@ pub struct App {
     startup_per_agent_delay: Duration,
     next_agent_resume_at: Option<Instant>,
     pub(crate) session_save_deadline: Option<Instant>,
-    pub(crate) session_save_thread: Option<std::thread::JoinHandle<()>>,
+    pub(crate) session_save_thread:
+        Option<std::thread::JoinHandle<crate::persist::SessionWriteOutcome>>,
+    /// Consecutive failed saves; drives the retry backoff.
+    session_save_failures: u32,
     session_writer: Arc<std::sync::Mutex<crate::persist::SessionWriter>>,
     pane_exit_checkpoint_pending: bool,
     server_hangup_probe: fn() -> bool,
@@ -662,6 +665,7 @@ impl App {
             next_agent_resume_at: None,
             session_save_deadline: None,
             session_save_thread: None,
+            session_save_failures: 0,
             session_writer,
             pane_exit_checkpoint_pending: false,
             #[cfg(not(test))]
@@ -3231,6 +3235,173 @@ mod tests {
         let _ = std::fs::remove_dir_all(config_home);
     }
 
+    fn block_session_temporary() -> std::path::PathBuf {
+        let data_dir = crate::session::data_dir();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let temporary = data_dir.join(format!("session.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        temporary
+    }
+
+    fn finish_background_session_save(app: &mut App) {
+        while app
+            .session_save_thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.poll_session_save_outcome();
+        assert!(app.session_save_thread.is_none());
+    }
+
+    #[test]
+    fn session_save_retry_delay_doubles_up_to_a_minute() {
+        let delays: Vec<_> = [1, 2, 3, 4, 6, 7, 40, u32::MAX]
+            .into_iter()
+            .map(super::session::session_save_retry_delay)
+            .collect();
+        assert_eq!(
+            delays,
+            [1, 2, 4, 8, 32, 60, 60, 60]
+                .map(Duration::from_secs)
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn failed_background_save_retries_with_backoff_until_it_succeeds() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let config_home = unique_temp_path("session-save-retry");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        std::env::remove_var(crate::session::SESSION_ENV_VAR);
+
+        let mut app = test_app();
+        app.policy.persist_session = true;
+        app.state.workspaces = vec![Workspace::test_new("retry")];
+        app.state.ensure_test_terminals();
+        let blocked = block_session_temporary();
+
+        for (failures, expected_delay) in [(1, 1), (2, 2)] {
+            let before = Instant::now();
+            app.session_save_deadline = Some(before - Duration::from_secs(1));
+            app.start_background_session_save();
+            assert!(app.session_save_deadline.is_none());
+            finish_background_session_save(&mut app);
+
+            assert_eq!(app.session_save_failures, failures);
+            let retry_at = app
+                .session_save_deadline
+                .expect("a failed save must schedule a retry");
+            let delay = retry_at.duration_since(before);
+            assert!(
+                delay >= Duration::from_secs(expected_delay)
+                    && delay < Duration::from_secs(expected_delay + 1),
+                "retry {failures} scheduled after {delay:?}"
+            );
+        }
+        assert!(!crate::session::data_dir().join("session.json").exists());
+
+        std::fs::remove_dir(&blocked).unwrap();
+        app.session_save_deadline = Some(Instant::now() - Duration::from_secs(1));
+        app.start_background_session_save();
+        finish_background_session_save(&mut app);
+
+        assert_eq!(app.session_save_failures, 0);
+        assert!(app.session_save_deadline.is_none());
+        assert!(crate::session::data_dir().join("session.json").exists());
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(config_home);
+    }
+
+    #[test]
+    fn failed_save_retry_does_not_postpone_an_earlier_scheduled_save() {
+        let mut app = test_app();
+        app.policy.persist_session = true;
+        let now = Instant::now();
+        let earlier = now + Duration::from_millis(200);
+        app.session_save_deadline = Some(earlier);
+
+        app.record_session_save_result(
+            Ok(crate::persist::SessionWriteOutcome {
+                session: Err(std::io::Error::other("disk full")),
+                history: Ok(()),
+            }),
+            now,
+        );
+
+        assert_eq!(app.session_save_failures, 1);
+        assert_eq!(app.session_save_deadline, Some(earlier));
+    }
+
+    #[test]
+    fn panicked_save_thread_counts_as_a_failure() {
+        let mut app = test_app();
+        app.policy.persist_session = true;
+        let now = Instant::now();
+
+        app.record_session_save_result(Err(Box::new("save thread panicked")), now);
+
+        assert_eq!(app.session_save_failures, 1);
+        assert_eq!(
+            app.session_save_deadline,
+            Some(now + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn poisoned_session_writer_keeps_saving() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let config_home = unique_temp_path("session-writer-poisoned");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        std::env::remove_var(crate::session::SESSION_ENV_VAR);
+
+        let mut app = test_app();
+        app.policy.persist_session = true;
+        app.state.workspaces = vec![Workspace::test_new("poisoned")];
+        app.state.ensure_test_terminals();
+        let writer = app.session_writer.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = writer.lock().unwrap();
+            panic!("poison the session writer");
+        })
+        .join();
+        assert!(app.session_writer.is_poisoned());
+
+        app.save_session_now();
+
+        assert!(crate::session::data_dir().join("session.json").exists());
+        assert!(!app.session_writer.is_poisoned());
+        assert_eq!(app.session_save_failures, 0);
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(config_home);
+    }
+
+    #[test]
+    fn shutdown_save_reports_one_failure_after_its_retries() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let config_home = unique_temp_path("session-shutdown-retry");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        std::env::remove_var(crate::session::SESSION_ENV_VAR);
+
+        let mut app = test_app();
+        app.policy.persist_session = true;
+        app.state.workspaces = vec![Workspace::test_new("shutdown")];
+        app.state.ensure_test_terminals();
+        let blocked = block_session_temporary();
+
+        app.save_session_on_shutdown();
+
+        assert_eq!(app.session_save_failures, 1);
+        assert!(!crate::session::data_dir().join("session.json").exists());
+        std::fs::remove_dir(blocked).unwrap();
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(config_home);
+    }
+
     #[test]
     fn background_session_save_reschedules_when_writer_is_busy() {
         let mut app = test_app();
@@ -3238,6 +3409,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         app.session_save_thread = Some(std::thread::spawn(move || {
             let _ = release_rx.recv();
+            crate::persist::SessionWriteOutcome::succeeded()
         }));
 
         app.start_background_session_save();
@@ -3259,6 +3431,7 @@ mod tests {
         app.session_save_thread = Some(std::thread::spawn(move || {
             let _ = release_rx.recv();
             done_tx.send(()).unwrap();
+            crate::persist::SessionWriteOutcome::succeeded()
         }));
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));

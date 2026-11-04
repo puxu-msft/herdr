@@ -52,8 +52,8 @@ fn save_json_to_path<T: serde::Serialize>(path: &Path, snapshot: &T) -> std::io:
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(snapshot)?;
-    let tmp_path = target.with_extension("json.tmp");
-    let mut temporary = std::fs::File::create(&tmp_path)?;
+    let tmp_path = temporary_path(&target);
+    let mut temporary = create_private_temporary(&tmp_path)?;
     // A rename can survive a hard crash before unflushed file contents reach disk.
     let result = temporary
         .write_all(json.as_bytes())
@@ -63,7 +63,73 @@ fn save_json_to_path<T: serde::Serialize>(path: &Path, snapshot: &T) -> std::io:
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
-    crate::platform::sync_parent_directory(target.parent().unwrap_or_else(|| Path::new(".")))
+    // The rename already published the new contents. Retrying cannot make a directory that refuses fsync durable, so report it without failing the save.
+    if let Err(err) =
+        crate::platform::sync_parent_directory(target.parent().unwrap_or_else(|| Path::new(".")))
+    {
+        warn!(
+            event = "persist.sync", subsystem = "persist", outcome = "error",
+            path = %target.display(), err = %err, "failed to sync session directory after save"
+        );
+    }
+    Ok(())
+}
+
+/// Temporary file for one write of `target`. Saves within a process are serialized by the session writer, so the process id keeps concurrent servers from truncating each other's in-flight file.
+fn temporary_path(target: &Path) -> PathBuf {
+    let mut name = target
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(format!(".{}.tmp", std::process::id()));
+    target.with_file_name(name)
+}
+
+/// Session files hold layout and terminal output, so they are created private.
+fn create_private_temporary(path: &Path) -> std::io::Result<std::fs::File> {
+    match crate::platform::create_config_temporary(path, true) {
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Only this process writes this name, so an existing file is a crash leftover.
+            std::fs::remove_file(path)?;
+            crate::platform::create_config_temporary(path, true)
+        }
+        result => result,
+    }
+}
+
+const STALE_TEMPORARY_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Remove temporary files that an interrupted save of `path` or its history left behind. No live write keeps a temporary for this long.
+pub(super) fn remove_stale_temporaries(path: &Path) {
+    let Some(directory) = path.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let prefixes = ["session.json.", "session-history.json."];
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.ends_with(".tmp") || !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_TEMPORARY_AGE);
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            tracing::info!(
+                event = "persist.cleanup", subsystem = "persist", outcome = "ok",
+                path = %entry.path().display(), "removed stale session temporary file"
+            );
+        }
+    }
 }
 
 pub(super) fn save_history_to_path(
@@ -78,7 +144,10 @@ pub(super) fn save_history_to_path(
 
 pub(super) fn clear_path(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
+        // Make the removal durable so a crash cannot bring the cleared file back.
+        Ok(()) => {
+            crate::platform::sync_parent_directory(path.parent().unwrap_or_else(|| Path::new(".")))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
