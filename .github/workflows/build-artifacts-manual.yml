@@ -193,7 +193,7 @@ jobs:
       matrix:
         include:
           - target: x86_64-pc-windows-msvc
-            os: windows-latest
+            os: windows-2022
             architecture: x86_64
             name: herdr-windows-x86_64.zip
           - target: aarch64-pc-windows-msvc
