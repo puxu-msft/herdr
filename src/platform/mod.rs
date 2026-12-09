@@ -616,6 +616,10 @@ pub use windows::*;
 #[path = "windows/clipboard.rs"]
 mod windows_clipboard_contract_tests;
 
+#[cfg(all(test, not(windows)))]
+#[path = "windows/notification_host.rs"]
+mod windows_notification_host_contract_tests;
+
 #[cfg(not(windows))]
 pub(crate) use process_cwd as pane_process_cwd;
 

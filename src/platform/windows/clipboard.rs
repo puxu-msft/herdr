@@ -152,14 +152,14 @@ mod native {
 
     fn write_with_owner(bytes: &[u8], owner: HWND) -> io::Result<()> {
         let units = encoded_text(bytes)?;
-        // Prepare the transferable memory before discarding the old clipboard.
-        let mut memory = TextMemory::new(&units)?;
         if owner.is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "clipboard writing requires a console window",
             ));
         }
+        // Prepare the transferable memory before discarding the old clipboard.
+        let mut memory = TextMemory::new(&units)?;
         let clipboard = open(owner)?;
         if unsafe { EmptyClipboard() } == 0 {
             return Err(io::Error::last_os_error());

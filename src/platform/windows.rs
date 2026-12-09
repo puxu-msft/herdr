@@ -17,6 +17,7 @@ mod clipboard;
 mod clipboard_image;
 pub use clipboard::{clipboard_text_matches, read_clipboard_text, write_clipboard};
 mod config_backup;
+mod notification_host;
 mod notifications;
 mod power;
 pub(crate) use notifications::{
@@ -2797,29 +2798,28 @@ pub fn signal_processes(pids: &[u32], signal: Signal) {
     }
 
     for &pid in pids {
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                pid,
-            )
-        };
-        if handle.is_null() {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error()
-                == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
+        let process = match ProcessHandle::try_open(
+            pid,
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+        ) {
+            Ok(process) => process,
+            // OpenProcess reports an invalid parameter once the pid no longer names a process.
+            Err(error)
+                if error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32) =>
             {
                 tracing::debug!(
                     pid,
                     error = %error,
                     "process exited before it could be opened for termination"
                 );
-            } else {
-                tracing::warn!(pid, error = %error, "failed to open process for termination");
+                continue;
             }
-            continue;
-        }
-        let process = ProcessHandle(handle);
+            Err(error) => {
+                tracing::warn!(pid, error = %error, "failed to open process for termination");
+                continue;
+            }
+        };
         if unsafe { TerminateProcess(process.0, 1) } == 0 {
             let error = std::io::Error::last_os_error();
             let mut exit_code = 0;
@@ -2960,13 +2960,23 @@ impl Drop for ClipboardGuard {
 
 impl ProcessHandle {
     fn open(pid: u32, access: u32) -> Option<Self> {
+        Self::try_open(pid, access).ok()
+    }
+
+    fn try_open(pid: u32, access: u32) -> std::io::Result<Self> {
         if pid == 0 {
-            return None;
+            return Err(std::io::Error::from_raw_os_error(
+                windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32,
+            ));
         }
         #[cfg(test)]
         PROCESS_INSPECTION_COUNTS.with_borrow_mut(|counts| counts.opens += 1);
         let handle = unsafe { OpenProcess(access, 0, pid) };
-        (!handle.is_null()).then_some(Self(handle))
+        if handle.is_null() {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
     }
 }
 
