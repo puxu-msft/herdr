@@ -117,6 +117,52 @@ runs:
           throw "The x64 Zig executable did not start correctly on Windows ARM64: $version"
         }
 
+    # The STL in MSVC 14.50+ (Visual Studio 2026) requires Clang 22, newer than Zig 0.16's clang,
+    # and fails with STL1000. Images that default to it, such as windows-11-arm, still ship the
+    # v143 (14.4x) toolset, so libghostty-vt's Zig build is pointed at that toolset instead.
+    - name: Select a Zig-compatible MSVC toolset
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+        $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1
+        if (-not $vs) { throw "vswhere found no Visual Studio installation" }
+        $defaultFile = Join-Path $vs "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+        $default = [version](Get-Content -LiteralPath $defaultFile -Raw).Trim()
+        $limit = [version]"14.50"
+        if ($default -lt $limit) {
+          Write-Host "Default MSVC toolset $default works with Zig 0.16"
+          exit 0
+        }
+        $arch = if ($env:RUNNER_ARCH -eq "ARM64") { "arm64" } else { "x64" }
+        $versioned = { param($dir) $dir.Name -match '^\d+(\.\d+)+$' }
+        $msvc = Get-ChildItem -LiteralPath (Join-Path $vs "VC\Tools\MSVC") -Directory |
+          Where-Object { (& $versioned $_) -and [version]$_.Name -lt $limit } |
+          Where-Object { (Test-Path -LiteralPath (Join-Path $_.FullName "include\yvals_core.h")) -and (Test-Path -LiteralPath (Join-Path $_.FullName "lib\$arch\msvcrt.lib")) } |
+          Sort-Object { [version]$_.Name } -Descending |
+          Select-Object -First 1
+        if (-not $msvc) { throw "Default MSVC toolset $default needs Clang 22 and no 14.4x toolset for $arch is installed" }
+        $kits = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots").KitsRoot10
+        $sdk = Get-ChildItem -LiteralPath (Join-Path $kits "Lib") -Directory |
+          Where-Object { & $versioned $_ } |
+          Where-Object { (Test-Path -LiteralPath (Join-Path $_.FullName "um\$arch\kernel32.lib")) -and (Test-Path -LiteralPath (Join-Path $kits "Include\$($_.Name)\ucrt\stdio.h")) } |
+          Sort-Object { [version]$_.Name } -Descending |
+          Select-Object -First 1
+        if (-not $sdk) { throw "No Windows SDK with $arch libraries is installed under $kits" }
+        $libc = Join-Path $env:RUNNER_TEMP "herdr-zig-msvc-libc.txt"
+        @(
+          "include_dir=$(Join-Path $kits "Include\$($sdk.Name)\ucrt")"
+          "sys_include_dir=$(Join-Path $msvc.FullName "include")"
+          "crt_dir=$(Join-Path $sdk.FullName "ucrt\$arch")"
+          "msvc_lib_dir=$(Join-Path $msvc.FullName "lib\$arch")"
+          "kernel32_lib_dir=$(Join-Path $sdk.FullName "um\$arch")"
+          "gcc_dir="
+        ) | Set-Content -LiteralPath $libc -Encoding ascii
+        "LIBGHOSTTY_VT_WINDOWS_LIBC=$libc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        Write-Host "Default MSVC toolset $default needs Clang 22; Zig uses MSVC $($msvc.Name) with Windows SDK $($sdk.Name):"
+        Get-Content -LiteralPath $libc
+
     - name: Restore Zig build cache
       if: inputs.zig-cache-key != ''
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

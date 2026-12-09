@@ -27,8 +27,9 @@ jobs:
           - name: macos
             os: macos-latest
             nextest_filter: not binary(live_handoff)
+          # windows-latest defaults to MSVC 14.50+, whose STL rejects Zig 0.16's clang (STL1000).
           - name: windows-x64
-            os: windows-latest
+            os: windows-2022
             targets: x86_64-pc-windows-msvc
           - name: windows-arm64
             os: windows-11-arm

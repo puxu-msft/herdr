@@ -28,7 +28,7 @@ describe("fork workflows", () => {
     expect(checks.jobs.check.strategy.matrix.include.map((entry: any) => entry.os)).toEqual([
       "ubuntu-latest",
       "macos-latest",
-      "windows-latest",
+      "windows-2022",
       "windows-11-arm",
     ]);
     expect(checks.jobs["windows-package"].strategy.matrix.include.map((entry: any) => entry.architecture)).toEqual([
