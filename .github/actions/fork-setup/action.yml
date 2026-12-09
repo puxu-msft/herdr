@@ -151,14 +151,16 @@ runs:
           Select-Object -First 1
         if (-not $sdk) { throw "No Windows SDK with $arch libraries is installed under $kits" }
         $libc = Join-Path $env:RUNNER_TEMP "herdr-zig-msvc-libc.txt"
-        @(
+        $entries = @(
           "include_dir=$(Join-Path $kits "Include\$($sdk.Name)\ucrt")"
           "sys_include_dir=$(Join-Path $msvc.FullName "include")"
           "crt_dir=$(Join-Path $sdk.FullName "ucrt\$arch")"
           "msvc_lib_dir=$(Join-Path $msvc.FullName "lib\$arch")"
           "kernel32_lib_dir=$(Join-Path $sdk.FullName "um\$arch")"
           "gcc_dir="
-        ) | Set-Content -LiteralPath $libc -Encoding ascii
+        )
+        # Zig splits the file on LF only, so a CR would end up inside every path.
+        [System.IO.File]::WriteAllText($libc, ($entries -join "`n") + "`n")
         "LIBGHOSTTY_VT_WINDOWS_LIBC=$libc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         Write-Host "Default MSVC toolset $default needs Clang 22; Zig uses MSVC $($msvc.Name) with Windows SDK $($sdk.Name):"
         Get-Content -LiteralPath $libc
