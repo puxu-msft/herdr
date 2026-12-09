@@ -1,6 +1,6 @@
 # Fork CI and distribution
 
-This fork (`puxu-msft/herdr`) tracks upstream [herdrdev/herdr](https://github.com/herdrdev/herdr) but replaces its GitHub automation and publishes its own builds. Upstream release instructions in `AGENTS.md` (`just preview`, `just release*`, preview-to-stable promotion, `herdr.dev` manifests, website deploys) describe upstream only and do not work here.
+This fork (`puxu-msft/herdr`) tracks upstream [herdrdev/herdr](https://github.com/herdrdev/herdr) but replaces its GitHub automation and publishes its own builds. Upstream release instructions in `AGENTS.md` (`just preview`, `just release*`, `just release-docs-check`, `just pre-release-check`, `just docs-contract-test`, preview-to-stable promotion, `herdr.dev` manifests, website deploys) describe upstream only. The fork removes that tooling: upstream's workflows and their `.github/scripts/` helpers, `scripts/release.py`, `scripts/changelog.py`, the `scripts/docs/` docs-snapshot tools, their tests, and the matching `just` recipes.
 
 ## One-time repository setup
 
@@ -55,12 +55,13 @@ The fork behavior comes from build-time variables that `build.rs` validates; bui
 Run `scripts/fork/sync-upstream.sh` on a clean tree. It fetches `herdrdev/herdr` `master` (adding an `upstream` remote when missing), merges it, and keeps the fork's CI:
 
 - removes every workflow that is not `fork-*` and `.github/dependabot.yml`, including ones upstream adds;
+- removes upstream's release and docs-publishing tooling (`.github/scripts/`, `scripts/release.py`, `scripts/changelog.py`, their tests, and `scripts/docs/`), including files upstream adds there;
 - restores `.github/workflows/fork-*`, `.github/actions/fork-*`, `scripts/fork/`, `FORK.md`, and `scripts/release-workflows.test.ts` from the fork;
-- saves upstream's changes to the replaced CI paths as a patch under `.git/fork-sync/` and lists them, so fixes worth porting are not lost silently;
+- saves upstream's changes to the replaced CI and tooling paths as a patch under `.git/fork-sync/` and lists them, so fixes worth porting are not lost silently;
 - reports action pins and Zig or Bun versions that differ from upstream `ci.yml`;
 - commits `merge: sync upstream master`, or stops with the remaining conflicts listed.
 
 Review the reported patch and drift, run `just check`, then push.
 
-Fork changes to shared upstream files are the usual merge conflicts to expect: `build.rs`, `src/build_info.rs`, `src/update.rs`, `src/remote/attach.rs`, `src/config/model.rs`, `src/cli.rs`, `.cargo/config.toml`, `distribution/install.ps1`, and `scripts/package_windows_conpty.ps1`.
+Fork changes to shared upstream files are the usual merge conflicts to expect: `build.rs`, `src/build_info.rs`, `src/update.rs`, `src/remote/attach.rs`, `src/config/model.rs`, `src/cli.rs`, `.cargo/config.toml`, `distribution/install.ps1`, `scripts/package_windows_conpty.ps1`, and `justfile`, whose upstream release recipes the fork removed.
 The native terminal binding and its Zig build now live in `crates/ghostty-vt/`; root `build.rs` retains the fork distribution overrides. Keep the Windows ARM64 compiler-rt patch in `vendor/libghostty-vt.patches.md` when refreshing the vendored library.

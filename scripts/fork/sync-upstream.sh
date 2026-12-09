@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
 # Merge upstream master into the current branch while keeping this fork's CI.
 #
-# Fork-owned paths always keep the fork's version: upstream workflows and
-# composite actions (including ones upstream adds) are removed, and fork
-# workflows, fork actions, fork scripts, FORK.md, and
-# scripts/release-workflows.test.ts are restored from HEAD. Upstream's changes
-# to the replaced paths are saved as a patch for review. Other conflicts are
-# left for manual resolution.
+# Fork-owned paths always keep the fork's version: upstream workflows and composite actions (including ones upstream adds) are removed, upstream's preview, stable-release, and docs-publishing tooling is removed, and fork workflows, fork actions, fork scripts, FORK.md, and scripts/release-workflows.test.ts are restored from HEAD.
+# Upstream's changes to the replaced paths are saved as a patch for review. Other conflicts are left for manual resolution.
 #
 # Env: UPSTREAM_REMOTE (upstream), UPSTREAM_URL (https://github.com/herdrdev/herdr.git),
 #      UPSTREAM_BRANCH (master), SYNC_COMMIT_SUBJECT (merge: sync upstream <branch>)
@@ -55,6 +51,10 @@ git ls-files -- .github/workflows .github/actions .github/dependabot.yml | sort 
     esac
 done
 
+# Upstream's release and docs-publishing tooling only serves its own CI; fork releases go through scripts/fork.
+upstream_only_paths=(.github/scripts scripts/release.py scripts/test_release.py scripts/changelog.py scripts/test_changelog.py scripts/docs)
+git rm -r -q -f --ignore-unmatch -- "${upstream_only_paths[@]}"
+
 git ls-tree -r --name-only HEAD -- .github/workflows .github/actions scripts/fork FORK.md scripts/release-workflows.test.ts |
     while IFS= read -r path; do
         case "$path" in
@@ -66,7 +66,7 @@ git ls-tree -r --name-only HEAD -- .github/workflows .github/actions scripts/for
 
 echo
 # Nothing upstream changes in the paths this fork replaces is merged; keep it reviewable instead.
-replaced_paths=(.github/workflows .github/actions .github/dependabot.yml scripts/release-workflows.test.ts)
+replaced_paths=(.github/workflows .github/actions .github/dependabot.yml scripts/release-workflows.test.ts "${upstream_only_paths[@]}")
 review_dir="$(git rev-parse --git-path fork-sync)"
 mkdir -p "$review_dir"
 review_patch="$review_dir/upstream-ci-${previous_base:0:12}..$(git rev-parse --short=12 "$upstream_ref").patch"

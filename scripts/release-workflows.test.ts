@@ -66,19 +66,4 @@ describe("fork workflows", () => {
       "https://github.com/${{ github.repository }}/releases/latest/download/preview.json",
     );
   });
-
-  test("release arguments are not interpolated into executable shell text", () => {
-    const input = `untrusted'\"$(echo unexpected-command)`;
-    for (const args of [
-      ["preview", input],
-      ["release-prepare", input, input],
-      ["release-publish", input, input],
-      ["release", input, input],
-    ]) {
-      const result = spawnSync("just", ["--dry-run", ...args], { encoding: "utf8" });
-      expect(result.status).toBe(0);
-      expect(result.stdout + result.stderr).not.toContain(input);
-      expect(result.stdout + result.stderr).not.toContain("unexpected-command");
-    }
-  });
 });
