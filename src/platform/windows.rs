@@ -4445,7 +4445,7 @@ mod tests {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Write-Output ready; Start-Sleep -Seconds 30",
+                "Write-Output ready; Start-Sleep -Seconds 300",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -4461,8 +4461,9 @@ mod tests {
                 .map(|_| line);
             let _ = ready_tx.send(result);
         });
+        // Windows PowerShell can take several seconds to start on a busy CI runner.
         let ready = ready_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(60))
             .expect("PowerShell did not report ready")
             .expect("read PowerShell ready");
         assert_eq!(ready.trim(), "ready", "unexpected PowerShell ready output");
@@ -4478,7 +4479,7 @@ mod tests {
 
         super::signal_processes(&[child.0.id()], super::Signal::Terminate);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let status = loop {
             if let Some(status) = child.0.try_wait().expect("wait for terminated PowerShell") {
                 break status;
