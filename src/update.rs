@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use interprocess::local_socket::traits::Stream as _;
 use serde::{Deserialize, Deserializer};
 
-const STABLE_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/latest.json";
-const PREVIEW_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/preview.json";
+const STABLE_UPDATE_MANIFEST_URL: &str = crate::build_info::STABLE_UPDATE_MANIFEST_URL;
+const PREVIEW_UPDATE_MANIFEST_URL: &str = crate::build_info::PREVIEW_UPDATE_MANIFEST_URL;
 const HOMEBREW_FORMULA_API_URL: &str = "https://formulae.brew.sh/api/formula/herdr.json";
 const HERDR_UPDATE_COMMAND: &str = "herdr update";
 const HOMEBREW_UPDATE_COMMAND: &str = "brew update && brew upgrade herdr";
@@ -4204,9 +4204,13 @@ mod tests {
             true
         ));
 
-        let with_windows: UpdateManifest = serde_json::from_str(
-            r#"{"version":"9.9.9","notes":"notes","assets":{"windows-x86_64":"https://example.com/herdr-windows-x86_64.zip"},"announcement":null}"#,
-        )
+        let asset_key = format!("windows-{}", platform_target().1);
+        let with_windows: UpdateManifest = serde_json::from_value(serde_json::json!({
+            "version": "9.9.9",
+            "notes": "notes",
+            "assets": { (asset_key): "https://example.com/herdr-windows.zip" },
+            "announcement": null
+        }))
         .unwrap();
         assert!(!first_windows_stable_is_pending(&with_windows, true, true));
     }

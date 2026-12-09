@@ -17,27 +17,32 @@ from scripts import package_windows_conpty as package
 
 class WindowsConptyPackageTests(unittest.TestCase):
     def test_local_build_installs_beside_cargos_reported_executable(self) -> None:
-        executable = Path("other-target/x86_64-pc-windows-msvc/release/herdr.exe")
-        cargo = mock.MagicMock()
-        cargo.__enter__.return_value = cargo
-        cargo.stdout = io.StringIO(
-            json.dumps(
-                {
-                    "reason": "compiler-artifact",
-                    "manifest_path": str(package.PROJECT_ROOT / "Cargo.toml"),
-                    "target": {"name": "herdr", "kind": ["bin"]},
-                    "executable": str(executable),
-                }
-            )
-            + "\n"
-        )
-        cargo.wait.return_value = 0
-        with (
-            mock.patch.object(package.subprocess, "Popen", return_value=cargo),
-            mock.patch.object(package, "install_local_bundle") as install,
-        ):
-            package.build_local_bundle(package.DEFAULT_METADATA)
-        self.assertEqual(install.call_args.args[-1], executable)
+        for architecture, machine in package.HERDR_PE_MACHINES.items():
+            with self.subTest(architecture=architecture), tempfile.TemporaryDirectory() as tmp:
+                executable = Path(tmp) / "other-target" / "release" / "herdr.exe"
+                executable.parent.mkdir(parents=True)
+                executable.write_bytes(self._pe_with_imports(machine, ["KERNEL32.dll"]))
+                cargo = mock.MagicMock()
+                cargo.__enter__.return_value = cargo
+                cargo.stdout = io.StringIO(
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": str(package.PROJECT_ROOT / "Cargo.toml"),
+                            "target": {"name": "herdr", "kind": ["bin"]},
+                            "executable": str(executable),
+                        }
+                    )
+                    + "\n"
+                )
+                cargo.wait.return_value = 0
+                with (
+                    mock.patch.object(package.subprocess, "Popen", return_value=cargo),
+                    mock.patch.object(package, "install_local_bundle") as install,
+                ):
+                    package.build_local_bundle(package.DEFAULT_METADATA)
+                self.assertEqual(install.call_args.args[-1], executable)
+                self.assertEqual(install.call_args.args[1], architecture)
 
     def test_pinned_metadata_and_notices_are_consistent(self) -> None:
         metadata = package.load_metadata(package.DEFAULT_METADATA)
@@ -81,9 +86,9 @@ class WindowsConptyPackageTests(unittest.TestCase):
         )
         self.assertIn('"nuget", "verify", "--all"', wrapper)
         self.assertIn("Get-AuthenticodeSignature", wrapper)
-        self.assertIn('conpty\\arm64\\OpenConsole.exe', wrapper)
-        self.assertIn('conpty\\x64\\OpenConsole.exe', wrapper)
-        self.assertIn('conpty\\conpty.dll', wrapper)
+        # The signed-file list comes from the per-architecture bundle in packaging/windows/conpty.json.
+        self.assertIn('packaging\\windows\\conpty.json', wrapper)
+        self.assertIn('$conptyManifest.bundles.$Architecture.files', wrapper)
         self.assertIn('"--architecture", $Architecture', wrapper)
         self.assertIn('"*Microsoft Corporation*"', wrapper)
 

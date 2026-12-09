@@ -43,8 +43,8 @@ const NONINTERACTIVE_SSH_STDERR_LIMIT: usize = 16 * 1024;
 const BRIDGE_FAILURE_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOTE_SERVER_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CURRENT_PROTOCOL: u32 = crate::protocol::PROTOCOL_VERSION;
-const STABLE_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/latest.json";
-const PREVIEW_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/preview.json";
+const STABLE_UPDATE_MANIFEST_URL: &str = crate::build_info::STABLE_UPDATE_MANIFEST_URL;
+const PREVIEW_UPDATE_MANIFEST_URL: &str = crate::build_info::PREVIEW_UPDATE_MANIFEST_URL;
 const REMOTE_BINARY_ENV_VAR: &str = "HERDR_REMOTE_BINARY";
 const REMOTE_OUTPUT_READY_MARKER: &str = "herdr-remote-output-ready:1";
 const WINDOWS_REMOTE_PATH_MARKER: &str = "herdr-remote-path:1:";
@@ -1831,19 +1831,17 @@ fn parse_windows_platform_probe(stdout: &str) -> Result<Option<DetectedRemotePla
     else {
         return Ok(None);
     };
-    let setup_note = match arch.trim().to_ascii_uppercase().as_str() {
-        "AMD64" | "X86_64" => None,
-        "ARM64" => Some(
-            "Windows ARM64 support is best-effort and uses x64 emulation; bugs and issues are expected.",
-        ),
+    let arch = match arch.trim().to_ascii_uppercase().as_str() {
+        "AMD64" | "X86_64" => "x86_64",
+        "ARM64" | "AARCH64" => "aarch64",
         arch => return Err(format!("unsupported remote platform: Windows {arch}")),
     };
     Ok(Some(DetectedRemotePlatform {
         platform: RemotePlatform {
             os: "windows",
-            arch: "x86_64",
+            arch,
         },
-        setup_note,
+        setup_note: None,
     }))
 }
 
@@ -4849,17 +4847,14 @@ mod tests {
     }
 
     #[test]
-    fn windows_arm64_probe_selects_x64_package() {
-        let platform = parse_windows_platform_probe("herdr-windows:ARM64")
-            .expect("Windows ARM64 should use the x64 build on a best-effort basis")
-            .expect("the Windows platform marker should be recognized");
-        assert_eq!(platform.platform.asset_key(), "windows-x86_64");
-        let note = platform
-            .setup_note
-            .expect("ARM64 setup must warn about emulation");
-        assert!(note.contains("best-effort"));
-        assert!(note.contains("x64 emulation"));
-        assert!(note.contains("bugs and issues are expected"));
+    fn windows_arm64_probe_selects_native_package() {
+        for arch in ["ARM64", "aarch64"] {
+            let detected = parse_windows_platform_probe(&format!("herdr-windows:{arch}"))
+                .expect("Windows ARM64 should use the native fork build")
+                .expect("the Windows platform marker should be recognized");
+            assert_eq!(detected.platform.asset_key(), "windows-aarch64");
+            assert_eq!(detected.setup_note, None);
+        }
     }
 
     #[test]

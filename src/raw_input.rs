@@ -290,7 +290,12 @@ impl RawInputByteFramer {
     /// at its ESC introducer stitches back together instead of leaking (#549).
     /// Overlapping queries each add their own replies to the window.
     pub(crate) fn host_color_query_sent(&mut self) {
-        self.host_color_query_sent_with_replies(HOST_COLOR_QUERY_REPLIES);
+        let replies = if crate::platform::should_query_host_terminal_palette() {
+            HOST_COLOR_QUERY_REPLIES
+        } else {
+            2
+        };
+        self.host_color_query_sent_with_replies(replies);
     }
 
     #[cfg(windows)]
@@ -3726,8 +3731,13 @@ mod tests {
         ));
 
         assert!(framer.push(b"\x1b").is_empty());
-        assert!(framer.flush_timeout().is_empty());
-        assert_eq!(framer.flush_timeout(), vec![b"\x1b".to_vec()]);
+        let first_flush = framer.flush_timeout();
+        if crate::platform::should_query_host_terminal_palette() {
+            assert!(first_flush.is_empty());
+            assert_eq!(framer.flush_timeout(), vec![b"\x1b".to_vec()]);
+        } else {
+            assert_eq!(first_flush, vec![b"\x1b".to_vec()]);
+        }
     }
 
     #[test]
@@ -3779,10 +3789,15 @@ mod tests {
         framer.host_color_query_sent();
         let mut first_batch =
             String::from("\x1b]10;rgb:6565/7b7b/8383\x1b\\\x1b]11;rgb:2424/2727/3a3a\x1b\\");
-        for index in 0..=u8::MAX {
-            let _ = write!(first_batch, "\x1b]4;{index};rgb:1111/2222/3333\x1b\\");
-        }
-        assert_eq!(framer.push(first_batch.as_bytes()).len(), 258);
+        let replies = if crate::platform::should_query_host_terminal_palette() {
+            for index in 0..=u8::MAX {
+                let _ = write!(first_batch, "\x1b]4;{index};rgb:1111/2222/3333\x1b\\");
+            }
+            HOST_COLOR_QUERY_REPLIES as usize
+        } else {
+            2
+        };
+        assert_eq!(framer.push(first_batch.as_bytes()).len(), replies);
 
         // The second batch is still outstanding, so its first reply split at ESC
         // must not leak into the pane as an Escape key.

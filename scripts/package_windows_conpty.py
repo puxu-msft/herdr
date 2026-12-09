@@ -405,12 +405,20 @@ def build_local_bundle(metadata_path: Path) -> None:
     if executable is None:
         raise ValueError("cargo did not report the Herdr executable")
 
+    machine = pe_machine(executable.read_bytes())
+    architecture = next(
+        (name for name, expected in HERDR_PE_MACHINES.items() if expected == machine),
+        None,
+    )
+    if architecture is None:
+        raise ValueError(f"unsupported Herdr PE architecture: 0x{machine:04x}")
+
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     if not target.is_absolute():
         target = PROJECT_ROOT / target
     install_local_bundle(
         metadata_path,
-        "x86_64",
+        architecture,
         target / "conpty" / "Microsoft.Windows.Console.ConPTY.nupkg",
         executable,
     )

@@ -568,6 +568,7 @@ async fn run_client_loop(
     let stdin_sgr_pixels_active = host_sgr_pixels_active.clone();
     let stdin_escape_disambiguation_active = config.host_escape_disambiguation_active;
     let stdin_initial_host_input = std::mem::take(&mut config.initial_host_input);
+    #[cfg(windows)]
     let stdin_host_capability_probe_kitty_graphics = config.kitty_graphics_requested;
     #[cfg(unix)]
     let stdin_direct_response = state.direct_graphics_response.clone();
@@ -587,6 +588,7 @@ async fn run_client_loop(
             stdin_sgr_pixels_active,
             stdin_escape_disambiguation_active,
             stdin_initial_host_input,
+            #[cfg(windows)]
             stdin_host_capability_probe_kitty_graphics,
             #[cfg(unix)]
             stdin_direct_response,

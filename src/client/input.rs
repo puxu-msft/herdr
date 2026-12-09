@@ -46,7 +46,7 @@ pub fn stdin_reader_loop(
     host_sgr_pixels_active: Arc<AtomicBool>,
     host_escape_disambiguation_active: bool,
     initial_host_input: Vec<u8>,
-    host_capability_probe_kitty_graphics: bool,
+    #[cfg(windows)] host_capability_probe_kitty_graphics: bool,
     #[cfg(unix)] direct_response: Arc<std::sync::Mutex<super::direct_graphics::ResponseMatcher>>,
     #[cfg(unix)] direct_response_active: Arc<AtomicBool>,
 ) {
@@ -67,8 +67,6 @@ pub fn stdin_reader_loop(
         );
     }
 
-    #[cfg(unix)]
-    let _ = host_capability_probe_kitty_graphics;
     #[cfg(unix)]
     unix_stdin_reader_loop(
         event_tx,
