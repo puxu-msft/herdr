@@ -1,0 +1,72 @@
+{
+  "checks": [
+    {
+      "name": "linux",
+      "os": "ubuntu-latest",
+      "nextest_filter": "all()"
+    },
+    {
+      "name": "macos",
+      "os": "macos-latest",
+      "nextest_filter": "not binary(live_handoff)",
+      "opt_in": "macos"
+    },
+    {
+      "name": "windows-x64",
+      "os": "windows-2022",
+      "targets": "x86_64-pc-windows-msvc"
+    },
+    {
+      "name": "windows-arm64",
+      "os": "windows-11-arm",
+      "targets": "aarch64-pc-windows-msvc"
+    }
+  ],
+  "platforms": [
+    {
+      "platform": "linux-x86_64",
+      "asset": "herdr-linux-x86_64",
+      "target": "x86_64-unknown-linux-musl",
+      "os": "ubuntu-latest",
+      "native": true,
+      "install": true
+    },
+    {
+      "platform": "linux-aarch64",
+      "asset": "herdr-linux-aarch64",
+      "target": "aarch64-unknown-linux-musl",
+      "os": "ubuntu-latest",
+      "native": false,
+      "install": false
+    },
+    {
+      "platform": "macos-aarch64",
+      "asset": "herdr-macos-aarch64",
+      "target": "aarch64-apple-darwin",
+      "os": "macos-latest",
+      "native": true,
+      "install": true,
+      "opt_in": "macos"
+    },
+    {
+      "platform": "windows-x86_64",
+      "asset": "herdr-windows-x86_64.zip",
+      "target": "x86_64-pc-windows-msvc",
+      "os": "windows-2022",
+      "native": true,
+      "install": true,
+      "windows_architecture": "x86_64",
+      "machine": "0x8664"
+    },
+    {
+      "platform": "windows-aarch64",
+      "asset": "herdr-windows-aarch64.zip",
+      "target": "aarch64-pc-windows-msvc",
+      "os": "windows-11-arm",
+      "native": true,
+      "install": true,
+      "windows_architecture": "arm64",
+      "machine": "0xAA64"
+    }
+  ]
+}

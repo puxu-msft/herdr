@@ -12,6 +12,14 @@ const ci = load("fork-ci");
 const checks = load("fork-checks");
 const build = load("fork-build");
 const release = load("fork-release");
+const python = process.platform === "win32" ? "python" : "python3";
+const runPython = (args: string[]): any => {
+  const result = spawnSync(python, args, { cwd: repoRoot, encoding: "utf8" });
+  expect(result.status).toBe(0);
+  return JSON.parse(result.stdout);
+};
+const selectMatrix = (kind: string, optIn = ""): any[] =>
+  runPython(["scripts/fork/matrix.py", kind, "--opt-in", optIn]);
 
 describe("fork workflows", () => {
   test("only fork-owned workflows exist", () => {
@@ -25,9 +33,9 @@ describe("fork workflows", () => {
     expect(ci.on.pull_request).toBeDefined();
     expect(ci.jobs.checks.uses).toBe("./.github/workflows/fork-checks.yml");
     expect(Object.keys(checks.on)).toEqual(["workflow_call"]);
-    expect(checks.jobs.check.strategy.matrix.include.map((entry: any) => entry.os)).toEqual([
+    expect(checks.jobs.check.strategy.matrix.include).toBe("${{ fromJSON(needs.matrix.outputs.checks) }}");
+    expect(selectMatrix("checks").map((entry: any) => entry.os)).toEqual([
       "ubuntu-latest",
-      "macos-latest",
       "windows-2022",
       "windows-11-arm",
     ]);
@@ -37,16 +45,31 @@ describe("fork workflows", () => {
     ]);
   });
 
+  test("macOS is opt-in everywhere and off by default", () => {
+    const switchInput = { type: "boolean", default: false };
+    expect(ci.on.workflow_dispatch.inputs.macos).toMatchObject(switchInput);
+    expect(ci.jobs.checks.with.macos).toBe("${{ inputs.macos == true || vars.FORK_MACOS == 'true' }}");
+    expect(checks.on.workflow_call.inputs.macos).toMatchObject(switchInput);
+    expect(build.on.workflow_call.inputs.macos).toMatchObject(switchInput);
+    expect(build.on.workflow_dispatch.inputs.macos).toMatchObject(switchInput);
+    expect(release.on.workflow_dispatch.inputs.macos).toMatchObject(switchInput);
+    expect(release.jobs.checks.with.macos).toBe("${{ needs.plan.outputs.macos == 'true' }}");
+    expect(release.jobs.build.with.macos).toBe("${{ needs.plan.outputs.macos == 'true' }}");
+
+    for (const kind of ["checks", "builds", "installs"]) {
+      const os = (optIn: string) => selectMatrix(kind, optIn).map((entry: any) => entry.os);
+      expect(os("")).not.toContain("macos-latest");
+      expect(os("macos")).toContain("macos-latest");
+    }
+  });
+
   test("release builds exactly the assets the manifest tooling publishes", () => {
-    const python = process.platform === "win32" ? "python" : "python3";
-    const result = spawnSync(
-      python,
-      ["-c", "import json, scripts.preview as p; print(json.dumps(sorted(p.EXPECTED_ASSET_NAMES.values())))"],
-      { cwd: repoRoot, encoding: "utf8" },
-    );
-    expect(result.status).toBe(0);
-    const assets = build.jobs.build.strategy.matrix.include.map((entry: any) => entry.asset).sort();
-    expect(assets).toEqual(JSON.parse(result.stdout));
+    const expected = runPython([
+      "-c",
+      "import json, scripts.preview as p; print(json.dumps(sorted(p.EXPECTED_ASSET_NAMES.values())))",
+    ]);
+    expect(build.jobs.build.strategy.matrix.include).toBe("${{ fromJSON(needs.matrix.outputs.builds) }}");
+    expect(selectMatrix("builds", "macos").map((entry: any) => entry.asset).sort()).toEqual(expected);
   });
 
   test("publishing waits for checks and builds that only follow this fork", () => {

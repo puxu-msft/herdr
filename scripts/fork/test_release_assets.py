@@ -45,13 +45,37 @@ class ForkReleaseAssetsTest(unittest.TestCase):
                 digest = hashlib.sha256(target.encode()).hexdigest()
                 (artifacts / name / f"{name}.sha256").write_text(f"{digest}  {name}\n", encoding="utf-8")
 
-            digests = release_assets.collect(artifacts, Path(tmp) / "release")
+            digests = release_assets.collect(artifacts, Path(tmp) / "release", ASSET_TARGETS)
             self.assertEqual(set(digests), set(ASSET_TARGETS))
 
             name = EXPECTED_ASSET_NAMES[ASSET_TARGETS[0]]
             (artifacts / name / name).write_bytes(b"tampered")
             with self.assertRaises(SystemExit):
-                release_assets.collect(artifacts, Path(tmp) / "release-again")
+                release_assets.collect(artifacts, Path(tmp) / "release-again", ASSET_TARGETS)
+
+    def test_collect_requires_every_selected_platform(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit):
+                release_assets.collect(Path(tmp) / "artifacts", Path(tmp) / "release", ["linux-x86_64"])
+
+    def test_restricted_manifest_lists_only_built_platforms(self):
+        built = ["linux-x86_64", "windows-x86_64"]
+        assets = {target: {"url": f"https://example.com/{target}", "sha256": "0" * 64} for target in ASSET_TARGETS}
+        earlier = {"assets": {"macos-aarch64": {"url": "https://example.com/old"}}}
+        manifest = {
+            "base_version": "1.2.3",
+            "build_id": "current",
+            "commit": "0123456789ab" * 3,
+            "assets": dict(assets),
+            "builds": {"current": {"assets": dict(assets)}, "earlier": earlier},
+        }
+
+        restricted = release_assets.restrict_manifest(manifest, built)
+
+        self.assertEqual(list(restricted["assets"]), built)
+        self.assertEqual(list(restricted["builds"]["current"]["assets"]), built)
+        self.assertEqual(restricted["builds"]["earlier"], earlier)
+        self.assertEqual(list(release_assets.installer_manifest(restricted)["assets"]), built)
 
     @unittest.skipIf(os.name == "nt", "install.sh is a Unix installer")
     def test_install_sh_installs_from_installer_manifest(self):

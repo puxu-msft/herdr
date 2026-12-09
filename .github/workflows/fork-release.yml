@@ -5,6 +5,11 @@ on:
     tags:
       - "fork-*"
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Also check, build, and publish macOS
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,6 +32,9 @@ jobs:
       endpoint_generation: ${{ steps.plan.outputs.endpoint_generation }}
       built_at: ${{ steps.plan.outputs.built_at }}
       published: ${{ steps.plan.outputs.published }}
+      macos: ${{ steps.plan.outputs.macos }}
+      opt_in: ${{ steps.plan.outputs.opt_in }}
+      installs: ${{ steps.plan.outputs.installs }}
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -40,6 +48,8 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # Tag pushes have no inputs; the FORK_MACOS repository variable enables macOS for them.
+          MACOS: ${{ inputs.macos == true || vars.FORK_MACOS == 'true' }}
         run: |
           set -euo pipefail
           commit="$(git rev-parse HEAD)"
@@ -62,6 +72,10 @@ jobs:
           base_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           protocol="$(python3 -c 'import re; print(re.search(r"pub const PROTOCOL_VERSION: u32 = (\d+);", open("src/protocol/wire.rs").read()).group(1))')"
           endpoint_generation="$(python3 -c 'import re; print(re.search(r"pub const ENDPOINT_PROTOCOL_GENERATION: u32 = (\d+);", open("src/protocol/endpoint.rs").read()).group(1))')"
+          opt_in=""
+          if [ "$MACOS" = "true" ]; then
+            opt_in=macos
+          fi
           {
             echo "tag=$tag"
             echo "build_id=$build_id"
@@ -71,12 +85,17 @@ jobs:
             echo "endpoint_generation=$endpoint_generation"
             echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "published=$published"
+            echo "macos=$MACOS"
+            echo "opt_in=$opt_in"
+            echo "installs=$(python3 scripts/fork/matrix.py installs --opt-in "$opt_in")"
           } | tee -a "$GITHUB_OUTPUT"
 
   checks:
     needs: plan
     if: needs.plan.outputs.published != 'true'
     uses: ./.github/workflows/fork-checks.yml
+    with:
+      macos: ${{ needs.plan.outputs.macos == 'true' }}
 
   build:
     needs: plan
@@ -85,6 +104,7 @@ jobs:
     with:
       build-id: ${{ needs.plan.outputs.build_id }}
       retention-days: 30
+      macos: ${{ needs.plan.outputs.macos == 'true' }}
 
   publish:
     needs: [plan, checks, build]
@@ -102,6 +122,7 @@ jobs:
       PROTOCOL: ${{ needs.plan.outputs.protocol }}
       ENDPOINT_GENERATION: ${{ needs.plan.outputs.endpoint_generation }}
       BUILT_AT: ${{ needs.plan.outputs.built_at }}
+      OPT_IN: ${{ needs.plan.outputs.opt_in }}
     steps:
       - name: Checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -129,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release
-          python3 scripts/fork/release_assets.py collect --artifacts artifacts --output release --sha-json preview-sha256.json
+          python3 scripts/fork/release_assets.py collect --artifacts artifacts --output release --sha-json preview-sha256.json --opt-in "$OPT_IN"
           previous_commit=""
           if [ -f previous/preview.json ]; then
             cp previous/preview.json release/preview.json
@@ -158,6 +179,7 @@ jobs:
             --notes NOTES.md \
             --sha-file preview-sha256.json \
             --retain 100
+          python3 scripts/fork/release_assets.py restrict-manifest --manifest release/preview.json --sha-json preview-sha256.json
           python3 scripts/fork/release_assets.py installers --repo "$GITHUB_REPOSITORY" --manifest release/preview.json --output release
           ls -l release
 
@@ -262,24 +284,14 @@ jobs:
           echo "$asset is downloadable."
 
   verify-install:
-    name: verify install (${{ matrix.name }})
+    name: verify install (${{ matrix.platform }})
     needs: [plan, publish]
     # Runs again for an already published tag, so installs can be re-verified by rerunning the release.
     if: always() && needs.plan.result == 'success' && (needs.plan.outputs.published == 'true' || needs.publish.result == 'success')
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux-x86_64
-            os: ubuntu-latest
-          - name: macos-aarch64
-            os: macos-latest
-          - name: windows-x86_64
-            os: windows-latest
-            machine: "0x8664"
-          - name: windows-aarch64
-            os: windows-11-arm
-            machine: "0xAA64"
+        include: ${{ fromJSON(needs.plan.outputs.installs) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:

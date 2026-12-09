@@ -2,6 +2,11 @@ name: Fork checks
 
 on:
   workflow_call:
+    inputs:
+      macos:
+        description: Also check macOS; hosted macOS runners are often unavailable, so it is opt-in.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,25 +20,30 @@ env:
   ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
 
 jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      checks: ${{ steps.select.outputs.checks }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Select check platforms
+        id: select
+        env:
+          OPT_IN: ${{ inputs.macos && 'macos' || '' }}
+        run: echo "checks=$(python3 scripts/fork/matrix.py checks --opt-in "$OPT_IN")" | tee -a "$GITHUB_OUTPUT"
+
   check:
     name: check (${{ matrix.name }})
+    needs: matrix
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux
-            os: ubuntu-latest
-            nextest_filter: all()
-          - name: macos
-            os: macos-latest
-            nextest_filter: not binary(live_handoff)
-          # windows-latest defaults to MSVC 14.50+, whose STL rejects Zig 0.16's clang (STL1000).
-          - name: windows-x64
-            os: windows-2022
-            targets: x86_64-pc-windows-msvc
-          - name: windows-arm64
-            os: windows-11-arm
-            targets: aarch64-pc-windows-msvc
+        include: ${{ fromJSON(needs.matrix.outputs.checks) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -69,7 +79,7 @@ jobs:
       - name: Test fork tooling
         if: runner.os == 'Linux'
         run: |
-          python3 -m unittest scripts.fork.test_release_assets
+          python3 -m unittest scripts.fork.test_release_assets scripts.fork.test_matrix
           shellcheck scripts/fork/*.sh
 
       - name: Run Linux tests

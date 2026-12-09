@@ -19,6 +19,10 @@ on:
         description: Build libghostty-vt with SIMD-accelerated code paths
         type: string
         default: "true"
+      macos:
+        description: Also build macOS; hosted macOS runners are often unavailable, so it is opt-in.
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       libghostty-optimize:
@@ -37,39 +41,39 @@ on:
         options:
           - "true"
           - "false"
+      macos:
+        description: Also build macOS
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      builds: ${{ steps.select.outputs.builds }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Select build platforms
+        id: select
+        env:
+          OPT_IN: ${{ inputs.macos && 'macos' || '' }}
+        run: echo "builds=$(python3 scripts/fork/matrix.py builds --opt-in "$OPT_IN")" | tee -a "$GITHUB_OUTPUT"
+
   build:
     name: build (${{ matrix.asset }})
+    needs: matrix
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            asset: herdr-linux-x86_64
-            native: true
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            asset: herdr-linux-aarch64
-            native: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            asset: herdr-macos-aarch64
-            native: true
-          - target: x86_64-pc-windows-msvc
-            os: windows-2022
-            asset: herdr-windows-x86_64.zip
-            windows_architecture: x86_64
-            native: true
-          - target: aarch64-pc-windows-msvc
-            os: windows-11-arm
-            asset: herdr-windows-aarch64.zip
-            windows_architecture: arm64
-            native: true
+        include: ${{ fromJSON(needs.matrix.outputs.builds) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:

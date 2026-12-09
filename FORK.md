@@ -13,19 +13,23 @@ This fork (`puxu-msft/herdr`) tracks upstream [herdrdev/herdr](https://github.co
 | Workflow | Trigger | Purpose |
 |---|---|---|
 | `fork-ci.yml` | Push to any branch, pull requests from other repositories, manual | Commit subject check (merge commits exempt) and `fork-checks.yml` |
-| `fork-checks.yml` | Called by CI and releases | Lint and tests on Linux, macOS, Windows x64, and Windows ARM64; Windows ConPTY packaging for both architectures |
+| `fork-checks.yml` | Called by CI and releases | Lint and tests on Linux, Windows x64, Windows ARM64, and opt-in macOS; Windows ConPTY packaging for both architectures |
 | `fork-windows-installer.yml` | Changes to `distribution/install.ps1` or its ARM64 test, manual | Windows ARM64 install against the upstream preview manifest (x86_64 fallback while upstream has no ARM64 asset) |
-| `fork-build.yml` | Called by releases, manual | Release builds of the five assets; manual runs only upload workflow artifacts |
-| `fork-release.yml` | Push of a `fork-*` tag, manual run on `master` | Checks and builds, GitHub release publishing, install checks on every native platform |
+| `fork-build.yml` | Called by releases, manual | Release builds of the platform assets; manual runs only upload workflow artifacts |
+| `fork-release.yml` | Push of a `fork-*` tag, manual run on `master` | Checks and builds, GitHub release publishing, install checks on the native platforms |
+
+The check, build, and install-check platforms live in `scripts/fork/matrix.json`; each workflow selects its matrix with `scripts/fork/matrix.py`.
+macOS is opt-in because hosted macOS arm64 runners are often unavailable to this repository and a waiting job is cancelled after 15 minutes. Check the `macos` box when running Fork CI, Fork build, or Fork release manually, or set the repository variable `FORK_MACOS` to `true` to include macOS in pushes and tag releases as well.
 
 Shared toolchain setup lives in `.github/actions/fork-setup`. Rust follows `rust-toolchain.toml`; the Zig and Bun versions and pinned action revisions are set in that action and the fork workflows.
 Windows ARM64 runners use the x64 Zig 0.16.0 executable under Windows emulation to cross-compile the ARM64 target because native Zig 0.16.0 crashes on those runners. The setup action checks its archive against a pinned SHA-256 digest.
+The STL in MSVC 14.50 and later (Visual Studio 2026) rejects Zig 0.16's clang with STL1000. Windows x64 jobs therefore run on `windows-2022`, and on images that default to a newer toolset, such as `windows-11-arm`, the setup action points libghostty-vt's Zig build at the installed 14.4x toolset through `LIBGHOSTTY_VT_WINDOWS_LIBC`.
 
 ## Publishing a build
 
 Push the commit, then run `scripts/fork/publish.sh [ref]` (default `HEAD`). It creates and pushes the tag `fork-<commit date>-<sha12>`, which starts `fork-release.yml`. On `master` you can instead run the Fork release workflow from the Actions tab.
 
-Each release contains the five platform assets (`herdr-linux-x86_64`, `herdr-linux-aarch64`, `herdr-macos-aarch64`, `herdr-windows-x86_64.zip`, `herdr-windows-aarch64.zip`), `preview.json` (the update manifest, with the last 100 builds for SSH remote installs), `install-manifest.json`, `install.sh`, `install.ps1`, `install.cmd`, and `SHA256SUMS`. Rerunning a release is safe: an already published tag is skipped, and an interrupted publish is accepted when the published binaries match.
+Each release contains the platform assets (`herdr-linux-x86_64`, `herdr-linux-aarch64`, `herdr-windows-x86_64.zip`, `herdr-windows-aarch64.zip`, and `herdr-macos-aarch64` when macOS is enabled), `preview.json` (the update manifest, listing only the platforms the release built, with the last 100 builds for SSH remote installs), `install-manifest.json`, `install.sh`, `install.ps1`, `install.cmd`, and `SHA256SUMS`. Rerunning a release is safe: an already published tag is skipped, and an interrupted publish is accepted when the published binaries match.
 
 ## Installing and updating fork builds
 
